@@ -1,6 +1,6 @@
 # Microservicio de Detección de Páginas Duplicadas (`services/duplicate`)
 
-Microservicio en **Python 3.12** que consume tareas desde RabbitMQ (`queue_dude`) y detecta páginas duplicadas dentro de documentos multipágina (`PDF`, `TIFF`/`Multi-TIFF`), guardando los hallazgos en **PostgreSQL 16** (`result_item` JSONB) y eliminando las imágenes temporales de `/shared-data` (`tmpfs`) al terminar.
+Microservicio en **Python 3.12** que consume tareas desde RabbitMQ (`queue_dude`) y detecta páginas duplicadas dentro de documentos multipágina (`PDF`, `TIFF`/`Multi-TIFF`). Guarda los hallazgos en **PostgreSQL o SQL Server** y elimina las imágenes temporales de `/shared-data` al terminar.
 
 ---
 
@@ -11,11 +11,11 @@ Microservicio en **Python 3.12** que consume tareas desde RabbitMQ (`queue_dude`
    - Solo los pares `(i, j)` con distancia de Hamming `<= 5` pasan a la fase de verificación estructural, evitando comparaciones innecesarias `O(N²)`.
 2. **Verificación estructural SSIM con caché en memoria y escalado `512px`:**
    - Carga en escala de grises **una sola vez** las páginas candidatas, redimensionadas a un lado máximo de `DUPLICATE_SSIM_MAX_DIM` (`512px`, `cv2.INTER_AREA`).
-   - Evalúa `structural_similarity (SSIM)` en paralelo; los pares con similitud `> 0.95` se registran en bloque en una sola transacción en PostgreSQL.
+   - Evalúa `structural_similarity (SSIM)` en paralelo y registra los pares con similitud `> 0.95` en una sola transacción.
 
 ---
 
-## Formato de resultados en PostgreSQL (`result_item.data`)
+## Formato de resultados (`result_item.data`)
 
 - **Cuando se encuentran duplicados:**
 ```json
@@ -46,11 +46,15 @@ Microservicio en **Python 3.12** que consume tareas desde RabbitMQ (`queue_dude`
 | `RABBITMQ_USER` / `RABBITMQ_PASS` | `user` / `password` | Credenciales AMQP |
 | `RABBITMQ_DLX` | `desd.dlx` | Exchange Dead-Letter (`queue_dude_dlq`) |
 | `QUEUE_NAME` | `queue_dude` | Cola de consumo |
-| `POSTGRES_URI` | `postgresql://user:password@postgres:5432/desd` | URI de PostgreSQL |
+| `DB_ENGINE` | `postgres` | Motor de base de datos. Valores admitidos `postgres` y `sqlserver` |
+| `POSTGRES_URI` | — | URI de la instancia PostgreSQL externa |
+| `SQLSERVER_ODBC_URI` | — | URI SQLAlchemy `mssql+pyodbc` para SQL Server |
 | `DUPLICATE_SSIM_MAX_DIM` | `512` | Lado máximo en píxeles antes de calcular SSIM (`0` desactiva el escalado) |
+
+Para SQL Server, usa la misma base de la API y la [configuración de conexión del worker](../worker/README.md). La imagen incluye Microsoft ODBC Driver 18.
 
 ---
 
 ## Manejo de errores y DLQ
 
-Ante cualquier fallo durante el procesamiento de un lote, el servicio actualiza `result_status.status = 'FAILED'` en PostgreSQL y envía `basic_nack(requeue=False)`, enrutando el mensaje a `queue_dude_dlq` para auditoría sin interrumpir el servicio.
+Ante un fallo durante el procesamiento de un lote, el servicio intenta registrar `result_status.status = 'FAILED'` y envía `basic_nack(requeue=False)` para enrutar el mensaje a `queue_dude_dlq`.

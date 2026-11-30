@@ -36,7 +36,20 @@ type triggerLocation struct {
 
 var triggerNames = []string{"trigger.txt", "trigger.json"}
 
-func Run(ctx context.Context, cfg config.Config, store *db.Store, pub *queue.Publisher) {
+type Store interface {
+	export.ResultStore
+
+	GetTaskStatusString(ctx context.Context, taskID string) (string, error)
+	AllocateUniqueTaskID(ctx context.Context, requested string) (string, error)
+	ResolveUserID(ctx context.Context, username string) (int, error)
+	CreateTask(ctx context.Context, taskID string, userID int, totalFiles int, modelsCSV string) (int, error)
+	SetTaskStatus(ctx context.Context, resultID int, status string, totalFiles int) error
+	InsertResultFiles(ctx context.Context, resultID int, taskID string, files []db.ResultFile) error
+	FinalizeIngestion(ctx context.Context, resultID int, totalFiles int, expectedItems int) (string, error)
+	UpdateResultFilesDir(ctx context.Context, taskID, dirPath string) error
+}
+
+func Run(ctx context.Context, cfg config.Config, store Store, pub *queue.Publisher) {
 	for _, sub := range []string{"inbox", "processing", "done", "failed", "results"} {
 		_ = os.MkdirAll(filepath.Join(cfg.HotfolderRoot, sub), 0o777)
 	}
@@ -199,7 +212,7 @@ func moveToFailed(failedDir, srcPath, taskID, reason string) {
 	}
 }
 
-func ingestBatch(ctx context.Context, cfg config.Config, store *db.Store, pub *queue.Publisher, loc triggerLocation) *activeJob {
+func ingestBatch(ctx context.Context, cfg config.Config, store Store, pub *queue.Publisher, loc triggerLocation) *activeJob {
 	processingRoot := filepath.Join(cfg.HotfolderRoot, "processing")
 	doneRoot := filepath.Join(cfg.HotfolderRoot, "done")
 	failedRoot := filepath.Join(cfg.HotfolderRoot, "failed")
@@ -395,7 +408,7 @@ func ingestBatch(ctx context.Context, cfg config.Config, store *db.Store, pub *q
 	}
 }
 
-func finalizeJob(ctx context.Context, cfg config.Config, store *db.Store, job *activeJob, finalStatus string) {
+func finalizeJob(ctx context.Context, cfg config.Config, store Store, job *activeJob, finalStatus string) {
 	resultsRoot := filepath.Join(cfg.HotfolderRoot, "results")
 	failedRoot := filepath.Join(cfg.HotfolderRoot, "failed")
 

@@ -22,11 +22,11 @@ import (
 
 type Server struct {
 	cfg   config.Config
-	store *db.Store
+	store Store
 	pub   *queue.Publisher
 }
 
-func NewServer(cfg config.Config, store *db.Store, pub *queue.Publisher) *Server {
+func NewServer(cfg config.Config, store Store, pub *queue.Publisher) *Server {
 	return &Server{cfg: cfg, store: store, pub: pub}
 }
 
@@ -97,18 +97,22 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
 
-	pgOK := s.store.Ping(ctx) == nil
+	dbOK := s.store.Ping(ctx) == nil
 	rmqOK := s.pub.IsHealthy()
 
+	engine := config.Postgres
+	if s.cfg.DBEngine == config.SQLServer {
+		engine = config.SQLServer
+	}
 	status := http.StatusOK
 	overall := "ok"
-	if !pgOK || !rmqOK {
+	if !dbOK || !rmqOK {
 		status = http.StatusServiceUnavailable
 		overall = "degraded"
 	}
 	writeJSON(w, status, map[string]any{
 		"status":   overall,
-		"postgres": pgOK,
+		engine:     dbOK,
 		"rabbitmq": rmqOK,
 	})
 }

@@ -1,0 +1,18 @@
+services:
+  api:
+    environment:
+      DB_ENGINE: sqlserver
+      POSTGRES_URI: !reset null
+      SQLSERVER_URI: "${SQLSERVER_URI:-}"
+
+  worker:
+    environment:
+      DB_ENGINE: sqlserver
+      POSTGRES_URI: !reset null
+      SQLSERVER_ODBC_URI: "${SQLSERVER_ODBC_URI:-}"
+
+  duplicate:
+    environment:
+      DB_ENGINE: sqlserver
+      POSTGRES_URI: !reset null
+      SQLSERVER_ODBC_URI: "${SQLSERVER_ODBC_URI:-}"

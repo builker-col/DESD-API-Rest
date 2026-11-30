@@ -2,7 +2,7 @@
 
 Plataforma de microservicios de alto rendimiento para **control de calidad documental mediante visión por computador** y **detección de páginas duplicadas** sobre documentos escaneados (`PDF`, `TIFF`/`Multi-TIFF`, `JPG`, `PNG`, `ZIP`).
 
-Diseñada con una arquitectura políglota orientada a eventos (**Go 1.23 + Python 3.12 + PostgreSQL 16 + RabbitMQ 3 + `tmpfs`**), capaz de procesar **>20 páginas por segundo a través de los 4 modelos simultáneamente** tanto por **API REST** como por **Hot-Folder local** sin latencia de red.
+Diseñada con una arquitectura políglota orientada a eventos (**Go 1.25 + Python 3.12 + PostgreSQL o SQL Server + RabbitMQ 3 + `tmpfs`**), capaz de procesar **>20 páginas por segundo a través de los 4 modelos simultáneamente** tanto por **API REST** como por **Hot-Folder local** sin latencia de red.
 
 ---
 
@@ -36,7 +36,7 @@ flowchart LR
         C2["Carpeta local<br/>hotfolder/inbox"]
     end
 
-    subgraph API["services/api (Go 1.23 · ~13 MB RAM)"]
+    subgraph API["services/api (Go 1.25 · ~13 MB RAM)"]
         HTTP["REST API v1<br/>JWT · RBAC · CIDR Cache · /health"]
         HF["Hot-Folder Watcher"]
         CONV["Conversor ultrarrápido<br/>pdfimages · mutool · libvips"]
@@ -45,7 +45,7 @@ flowchart LR
 
     TMP[("/shared-data<br/>tmpfs 2 GB en RAM")]
     RMQ[("RabbitMQ 3<br/>queue_worker · queue_dude<br/>+ DLX/DLQ")]
-    PG[("PostgreSQL 16<br/>user · encargado_users<br/>result · result_file · result_item")]
+    DB[("PostgreSQL o SQL Server<br/>user · encargado_users<br/>result · result_file · result_item")]
 
     subgraph Workers["Microservicios de Procesamiento (Python 3.12)"]
         W["services/worker<br/>4 modelos unificados<br/>Prefetch · ONNX / OpenVINO"]
@@ -58,15 +58,15 @@ flowchart LR
     HF --> CONV
     CONV -->|"JPEG ≤960px"| TMP
     CONV -->|"Streaming AMQP"| RMQ
-    HTTP <--> PG
-    HF <--> PG
-    EXP <-->|"Cursor pgx"| PG
+    HTTP <--> DB
+    HF <--> DB
+    EXP <-->|"Lectura en streaming"| DB
     RMQ --> W
     RMQ --> D
     TMP -->|"Lectura + auto-limpieza"| W
     TMP -->|"Lectura + auto-limpieza"| D
-    W -->|"Bulk INSERT + UPDATE atómico"| PG
-    D -->|"Bulk INSERT + UPDATE"| PG
+    W -->|"Bulk INSERT + UPDATE atómico"| DB
+    D -->|"Bulk INSERT + UPDATE"| DB
 ```
 
 ---
@@ -76,9 +76,11 @@ flowchart LR
 ```text
 DESD-API-Rest/
 ├── docker-compose.yml              # Orquestación con healthchecks, tmpfs y restart policies
+├── docker-compose.sqlserver.yml    # Variante para conectar con SQL Server
+├── docker-compose.sqlserver.local.yml # Instancia SQL Server de desarrollo
 ├── .env.example                    # Plantilla de variables de entorno
 ├── services/
-│   ├── api/                        # Microservicio API REST + Hot-Folder + Conversor (Go 1.23)
+│   ├── api/                        # Microservicio API REST + Hot-Folder + Conversor (Go 1.25)
 │   │   ├── Dockerfile
 │   │   ├── go.mod
 │   │   ├── cmd/api/main.go
@@ -105,24 +107,32 @@ DESD-API-Rest/
 ## Inicio rápido (Quick Start)
 
 ### Requisitos
-- **Docker** 24+ y **Docker Compose** v2+.
+- **Docker** 24+ y **Docker Compose** v2.24.4 o posterior para la variante SQL Server.
 
 ### 1. Configurar variables de entorno
 ```bash
 cp .env.example .env
 ```
-> **Nota en macOS:** AirPlay Receiver ocupa el puerto `5000`; ajusta `API_PORT=5001` en `.env`. En Linux/Windows el puerto por defecto es `5000`.
-> **Producción:** cambia `JWT_SECRET_KEY`, `POSTGRES_PASSWORD` y `RABBITMQ_PASS` en `.env`.
 
-### 2. Construir y levantar el stack
+Crea la base de aplicación en tu instancia PostgreSQL externa y configura `POSTGRES_URI` en `.env`. La API, `worker` y `duplicate` comparten esta URI. El host debe ser accesible desde los contenedores y la cuenta debe tener permisos para aplicar las migraciones en el esquema de la aplicación.
+
+```dotenv
+POSTGRES_URI=postgresql://usuario:clave@servidor:5432/desd?sslmode=require
+```
+
+Usa el modo TLS indicado por tu servidor y codifica los caracteres reservados de la URI. Si vienes del Compose anterior con PostgreSQL interno, detén el stack con `docker compose down --remove-orphans` sin `-v` para conservar el volumen anterior. Restaura su respaldo en la instancia externa si quieres conservar el historial. [Formato de las URI de PostgreSQL](https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-CONNSTRING-URIS)
+
+> **Nota en macOS:** AirPlay Receiver ocupa el puerto `5000`; ajusta `API_PORT=5001` en `.env`. En Linux/Windows el puerto por defecto es `5000`.
+> **Producción:** configura `JWT_SECRET_KEY` y `RABBITMQ_PASS` en `.env`.
+
+### 2. Construir y levantar el stack con PostgreSQL
 ```bash
-docker compose build
-docker compose up -d
+docker compose up -d --build --wait
 ```
 
 Al iniciar por primera vez sobre una base vacía, `api` ejecuta automáticamente las migraciones y siembra:
 - Usuario administrador inicial: `admin` / `admin`
-- IPs permitidas locales: `127.0.0.1`, `::1`, `172.16.0.0/12`, `192.168.0.0/16`
+- IPs permitidas locales: `127.0.0.1`, `::1`, `172.16.0.0/12`, `192.168.0.0/16`, `10.0.0.0/8`
 
 ### 3. Verificar salud de los servicios
 ```bash
@@ -161,6 +171,68 @@ curl -H "Authorization: Bearer $TOKEN" \
 ```bash
 API_BASE_URL=http://localhost:${API_PORT:-5000} python3 test/test_rbac.py
 ```
+
+### Usar SQL Server con Docker Compose
+
+#### SQL Server externo
+
+1. Crea la base de aplicación si aún no existe. En este ejemplo se llama `desd`. El nivel de compatibilidad de la base debe ser 130 o superior.
+
+   ```sql
+   CREATE DATABASE [desd];
+   ```
+
+2. Configura las dos URI en `.env`. La API en Go usa `SQLSERVER_URI` con `go-mssqldb`. Los servicios `worker` y `duplicate` usan `SQLSERVER_ODBC_URI` con SQLAlchemy y Microsoft ODBC Driver 18. Ambas URI deben apuntar a la misma base en un host accesible desde los contenedores.
+
+   ```dotenv
+   SQLSERVER_URI=sqlserver://usuario:clave@servidor:1433?database=desd&encrypt=true
+   SQLSERVER_ODBC_URI=mssql+pyodbc://usuario:clave@servidor:1433/desd?driver=ODBC+Driver+18+for+SQL+Server&Encrypt=yes
+   ```
+
+   Si la contraseña contiene caracteres con significado en la URI, codifícalos en ambas cadenas. Por ejemplo, un `%` literal se representa como `%25`, y un `@` como `%40`. La contraseña almacenada en SQL Server sigue siendo la misma.
+
+3. Levanta el stack. La cuenta de la API debe poder crear tablas, índices y funciones en `dbo` y leer y escribir en las tablas. Los workers arrancan cuando la API termina de aplicar las migraciones y pasa el chequeo de salud.
+
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.sqlserver.yml up -d --build --wait
+   curl -fsS http://localhost:${API_PORT:-5000}/health
+   # {"rabbitmq":true,"sqlserver":true,"status":"ok"}
+   ```
+
+   Si `API_PORT` está definido solo en `.env`, usa ese valor en el comando `curl`.
+
+La API aplica las migraciones pendientes en cada arranque. En una base vacía crea todas las tablas y registra cada versión. Para comprobar el registro, ejecuta esta consulta en la base de la aplicación:
+
+```sql
+SELECT version, applied_at
+FROM dbo.desd_schema_migrations
+ORDER BY version;
+```
+
+#### Diagnóstico del arranque con SQL Server
+
+Si Compose indica que la API está `unhealthy` y los workers esperan, revisa el primer error de la API:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.sqlserver.yml logs --tail=60 api
+```
+
+- **`SQLSERVER_URI inválida`**. Comprueba el formato y la codificación de la contraseña en ambas URI.
+- **`TLS Handshake failed`, `x509` o certificado autofirmado**. En producción, instala un certificado emitido por una autoridad confiable para los contenedores y usa en ambas URI el nombre DNS que figura en el certificado. Si conectas por IP, el certificado debe incluirla en sus nombres alternativos. [Diagnóstico de certificados de Microsoft](https://learn.microsoft.com/en-us/sql/connect/odbc/connection-troubleshooting?view=sql-server-ver17)
+
+En un entorno de pruebas con un certificado autofirmado, agrega `&TrustServerCertificate=true` a `SQLSERVER_URI` y `&TrustServerCertificate=yes` a `SQLSERVER_ODBC_URI`, manteniendo los parámetros `encrypt`. Esta excepción mantiene el cifrado y desactiva la verificación de la identidad del servidor. Vuelve a ejecutar `up -d --wait` con los mismos archivos Compose para que los contenedores carguen el cambio. [Configuración de cifrado y validación en ODBC](https://learn.microsoft.com/en-us/sql/connect/odbc/linux-mac/connection-string-keywords-and-data-source-names-dsns?view=sql-server-ver17)
+
+#### SQL Server local de desarrollo
+
+Define `MSSQL_SA_PASSWORD` en `.env`. Puedes generar una clave alfanumérica con `printf 'Aa1%s\n' "$(openssl rand -hex 24)"`. Si la clave contiene caracteres reservados en URI, define además `MSSQL_SA_PASSWORD_URLENCODED` con su valor codificado. Esta variante usa SQL Server 2022 Developer, crea la base `desd` y conserva los datos en `sqlserver-data`. Compose genera las dos URI y aplica la excepción de certificado de desarrollo. La imagen oficial usa Linux x86-64. [Plataformas soportadas por Microsoft](https://learn.microsoft.com/sql/linux/quickstart-install-connect-docker)
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.sqlserver.yml -f docker-compose.sqlserver.local.yml up -d --build --wait
+curl http://localhost:${API_PORT:-5000}/health
+# {"rabbitmq":true,"sqlserver":true,"status":"ok"}
+```
+
+Si vas a cambiar de motor en un proyecto Compose existente, primero ejecuta `down` con los mismos archivos que usaste para levantarlo y omite `-v` para conservar sus datos. Cada motor usa su propia base. El cambio de configuración no transfiere el historial.
 
 ---
 

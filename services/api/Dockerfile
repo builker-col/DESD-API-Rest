@@ -1,11 +1,12 @@
 # Etapa 1: compilación estática de la API + Hot-Folder en Go (zero-cgo)
-FROM golang:1.23-bookworm AS builder
+FROM golang:1.25-bookworm AS builder
 
 WORKDIR /src
-COPY go.mod ./
+COPY go.mod go.sum ./
+RUN go mod download
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
-RUN go mod tidy && CGO_ENABLED=0 go build -ldflags="-s -w" -o /desd-api ./cmd/api
+RUN CGO_ENABLED=0 go build -mod=readonly -ldflags="-s -w" -o /desd-api ./cmd/api
 
 # Etapa 2: runtime mínimo con MuPDF (mutool), Poppler (pdfimages/pdfinfo/pdftoppm) y libvips (SIMD)
 FROM debian:bookworm-slim

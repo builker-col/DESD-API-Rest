@@ -80,7 +80,7 @@ echo.
 echo Los servicios estan disponibles en:
 echo - API: http://localhost:5000
 echo - RabbitMQ Management: http://localhost:15672
-echo - PostgreSQL: localhost:5432
+echo - PostgreSQL externo: configurado mediante POSTGRES_URI en .env
 echo.
 echo Para ver los logs en tiempo real ejecuta:
 echo docker-compose logs -f

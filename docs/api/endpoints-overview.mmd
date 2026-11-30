@@ -1,5 +1,5 @@
 graph LR
-  subgraph API["services/api (Go 1.23)"]
+  subgraph API["services/api (Go 1.25)"]
     H["GET /health"]
     A["POST /api/v1/auth"]
     B["POST/GET/PUT/DELETE /api/v1/user"]
@@ -17,7 +17,7 @@ graph LR
   TMP[("/shared-data (tmpfs 2GB)")]
   Q1[("RabbitMQ: queue_worker + DLQ")]
   Q2[("RabbitMQ: queue_dude + DLQ")]
-  PG[("PostgreSQL 16: user, encargado_users, allowed_ips, result, result_status, result_file, result_item")]
+  DB[("PostgreSQL o SQL Server")]
 
   C -->|"pdfimages / mutool / vips"| TMP
   D -->|"pdfimages / mutool / vips"| TMP
@@ -26,11 +26,11 @@ graph LR
   HF -->|"streaming"| Q1
   D --> Q2
   HF --> Q2
-  G -->|"streaming CSV (pgx)"| PG
-  R -->|"Excel .xlsx (excelize)"| PG
-  E --> PG
-  F --> PG
-  ENC --> PG
-  AD --> PG
-  H --> PG
+  G -->|"lectura de resultados"| DB
+  R -->|"consulta de archivos y alertas"| DB
+  E --> DB
+  F --> DB
+  ENC --> DB
+  AD --> DB
+  H --> DB
   H --> Q1

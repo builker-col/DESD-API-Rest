@@ -16,9 +16,16 @@ type ConverterConfig struct {
 	PDFChunkSize  int
 }
 
+const (
+	Postgres  = "postgres"
+	SQLServer = "sqlserver"
+)
+
 type Config struct {
 	ListenAddr       string
+	DBEngine         string
 	PostgresURI      string
+	SQLServerURI     string
 	RabbitMQHost     string
 	RabbitMQUser     string
 	RabbitMQPass     string
@@ -38,7 +45,7 @@ type Config struct {
 func Load() Config {
 	pgURI := strings.TrimSpace(os.Getenv("POSTGRES_URI"))
 	if pgURI == "" {
-		pgURI = getEnv("SQLALCHEMY_DATABASE_URI", "postgresql://user:password@postgres:5432/desd")
+		pgURI = getEnv("SQLALCHEMY_DATABASE_URI", "")
 	}
 
 	defaultWorkers := runtime.NumCPU()
@@ -56,7 +63,9 @@ func Load() Config {
 
 	return Config{
 		ListenAddr:     getEnv("API_LISTEN_ADDR", ":5000"),
+		DBEngine:       strings.ToLower(getEnv("DB_ENGINE", Postgres)),
 		PostgresURI:    pgURI,
+		SQLServerURI:   strings.TrimSpace(os.Getenv("SQLSERVER_URI")),
 		RabbitMQHost:   getEnv("RABBITMQ_HOST", "rabbitmq"),
 		RabbitMQUser:   getEnv("RABBITMQ_USER", "user"),
 		RabbitMQPass:   getEnv("RABBITMQ_PASS", "password"),

@@ -6,18 +6,20 @@ Este documento detalla el diseño técnico, el flujo de datos, el modelo de pers
 
 ## 1. Visión general de componentes
 
-El sistema consta de **5 contenedores** coordinados por Docker Compose:
+Docker Compose coordina **cuatro contenedores de aplicación y mensajería**. Los tres servicios de aplicación usan una misma base de datos.
 
 | Servicio | Tecnología | Rol | Estado / Escalado |
 |---|---|---|---|
-| `api` | **Go 1.23** (`net/http`, `pgx/v5`, `amqp091-go`, `excelize/v2`) | API REST v1, Auth JWT + RBAC (`admin`, `encargado`, `user`), CIDR allowlist, Hot-Folder local, conversión de documentos, exportación CSV en streaming y reporte Excel (`.xlsx`) | Stateless HTTP + watcher singleton (`HOTFOLDER_ENABLED`) |
+| `api` | **Go 1.25** (`net/http`, `pgx/v5`, `go-mssqldb`, `amqp091-go`, `excelize/v2`) | API REST v1, Auth JWT + RBAC (`admin`, `encargado`, `user`), CIDR allowlist, Hot-Folder local, conversión de documentos, exportación CSV en streaming y reporte Excel (`.xlsx`) | Stateless HTTP + watcher singleton (`HOTFOLDER_ENABLED`) |
 | `worker` | **Python 3.12** (`onnxruntime`, `openvino`, `opencv`, `SQLAlchemy`) | Inferencia paralela de los 4 modelos (`cude`, `rode`, `legibility`, `tilde`) con prefetch de 3 etapas | Escalable horizontalmente (`--scale worker=N`) |
 | `duplicate` | **Python 3.12** (`imagehash`, `scikit-image`, `opencv`, `SQLAlchemy`) | Detección de páginas duplicadas (pHash paralelo + SSIM `512px`) | Escalable horizontalmente (`--scale duplicate=N`) |
-| `postgres` | **PostgreSQL 16** | Fuente única de verdad: usuarios, IPs, tareas, estados atómicos y resultados (`JSONB`) | Volumen persistente `postgres-data` |
+| Base de datos | **PostgreSQL 16 o SQL Server 2022** | Persiste usuarios, IPs, tareas, estados y resultados | PostgreSQL externo mediante `POSTGRES_URI`. SQL Server externo mediante `SQLSERVER_URI` y `SQLSERVER_ODBC_URI`, con variante local de desarrollo |
 | `rabbitmq` | **RabbitMQ 3 Management** | Bus de mensajería duradero con Dead-Letter Exchange (`desd.dlx`) | Colas `queue_worker`, `queue_dude` + `*_dlq` |
 
+La API aplica las migraciones al iniciar. Compose espera a que la API pase su chequeo de salud antes de iniciar los workers. [Configuración de las bases de datos](../README.md#inicio-rápido-quick-start)
+
 Almacenamiento transitorio:
-- **`/shared-data` (`tmpfs` 2 GB en RAM):** volumen compartido en memoria entre `api`, `worker` y `duplicate`. Elimina I/O físico de disco para imágenes intermedias; cada archivo se elimina automáticamente al confirmarse su escritura en PostgreSQL.
+- **`/shared-data` (`tmpfs` 2 GB en RAM).** Volumen compartido entre `api`, `worker` y `duplicate` para las imágenes intermedias. Los workers eliminan los archivos temporales al terminar de procesarlos.
 
 ---
 
@@ -31,10 +33,10 @@ sequenceDiagram
     participant TMP as /shared-data (tmpfs)
     participant RMQ as RabbitMQ (queue_worker)
     participant W as services/worker (3 etapas)
-    participant PG as PostgreSQL 16
+    participant DB as PostgreSQL o SQL Server
 
     Client->>API: Subida multipart streaming / trigger.txt
-    API->>PG: INSERT result + result_status (UPLOADING, expected=NULL)
+    API->>DB: INSERT result + result_status (UPLOADING, expected=NULL)
     par Conversión paralela por archivo / bloque
         API->>TMP: pdfimages -j / mutool 960px / vips thumbnail
         API->>RMQ: PublishJSON por página (streaming)
@@ -43,10 +45,10 @@ sequenceDiagram
     RMQ->>W: Entrega mensaje (prefetch=8)
     W->>TMP: Etapa 1 (Prefetch): cv2.imread + blobFromImage (960/640)
     W->>W: Etapa 2 (Inferencia): 4 modelos en paralelo con tensores compartidos
-    W->>PG: Etapa 3 (DB Batch): 1 bulk INSERT result_item + UPDATE atómico processed += N
+    W->>DB: Inserta el lote en result_item y actualiza el progreso en una transacción
     W->>TMP: Elimina JPEG y directorio vacío (os.rmdir)
     W->>RMQ: basic_ack (thread-safe)
-    API->>PG: FinalizeIngestion (UPDATE atómico expected = total, status = COMPLETED si ya terminó)
+    API->>DB: FinalizeIngestion (UPDATE atómico expected = total, status = COMPLETED si ya terminó)
     API-->>Client: 202 { task_id } (o CSV automático en hotfolder/results/)
 ```
 
@@ -65,13 +67,13 @@ La conversión elige automáticamente el camino más rápido por tipo de documen
 - **Decodificación y tensores compartidos:** una página se lee y decodifica del `tmpfs` **una sola vez**. Los modelos `cude`, `rode` y `legibility` comparten exactamente el mismo tensor `1×3×960×960` generado con `cv2.dnn.blobFromImage` (C++/SIMD, sin copias `float64`), y `tilde` recibe `1×3×640×640`.
 - **Etapa 1 (Prefetch threads):** decodifica y preprocesa la página `N+1` mientras la etapa 2 infiere la página `N`.
 - **Etapa 2 (Inferencia paralela):** ejecuta todos los modelos solicitados en paralelo (ONNX Runtime / OpenVINO liberan el GIL). En CPUs Intel usa OpenVINO IR; en ARM64/otros usa ONNX Runtime (`ORT_ENABLE_ALL`, soporte opset 22).
-- **Etapa 3 (Escritor PostgreSQL en micro-lotes):** agrupa hasta `WORKER_DB_BATCH_SIZE` páginas en una sola transacción (1 bulk `INSERT` + 1 `UPDATE` atómico), elimina las imágenes de `tmpfs` y envía `basic_ack` thread-safe a RabbitMQ.
+- **Etapa 3 (Escritura en microlotes).** Agrupa hasta `WORKER_DB_BATCH_SIZE` páginas en una transacción con una inserción por lote y una actualización atómica por tarea. Elimina las imágenes de `tmpfs` y confirma los mensajes a RabbitMQ después de persistir los resultados.
 
 ### 3.3 Sincronización atómica sin condiciones de carrera
 Para soportar streaming real (el worker puede terminar antes o después de que la API acabe de convertir el último PDF) sin `SELECT COUNT(*)`:
 - Mientras se ingieren archivos, `result_status.total_items_expected` permanece `NULL`.
 - Cada commit del worker incrementa atómicamente `total_items_processed = total_items_processed + :added` y pasa a `COMPLETED` solo si `total_items_expected IS NOT NULL AND total_items_processed >= total_items_expected`.
-- Al terminar la ingesta, `api` fija `total_items_expected = :expected` y verifica atómicamente en la misma sentencia `UPDATE ... RETURNING` si `total_items_processed >= :expected` para marcar `COMPLETED` de inmediato si los workers ya acabaron.
+- Al terminar la ingesta, `api` fija `total_items_expected = :expected` y actualiza el estado en la misma sentencia según el número de resultados procesados. PostgreSQL devuelve el estado con `RETURNING` y SQL Server con `OUTPUT INSERTED.status`.
 
 ### 3.4 Tolerancia a fallos con Dead-Letter Queues (DLQ)
 - Exchange `desd.dlx` (`direct`, durable) enlazado a `queue_worker_dlq` y `queue_dude_dlq`.
@@ -79,7 +81,9 @@ Para soportar streaming real (el worker puede terminar antes o después de que l
 
 ---
 
-## 4. Modelo de datos (PostgreSQL 16)
+## 4. Modelo de datos
+
+Ambos motores usan las mismas entidades. PostgreSQL almacena los resultados en `JSONB` y el estado en un enum. SQL Server usa `nvarchar(max)` con validación `ISJSON` para los resultados y `varchar` con una restricción `CHECK` para los estados. El siguiente diagrama muestra los tipos de PostgreSQL. [Migraciones PostgreSQL](../services/api/internal/db/migrations/postgres) · [Migraciones SQL Server](../services/api/internal/db/migrations/sqlserver)
 
 ```mermaid
 erDiagram
@@ -163,7 +167,7 @@ erDiagram
 
 | Decisión | Alternativa descartada | Justificación |
 |---|---|---|
-| **PostgreSQL único (`JSONB`)** | MongoDB + PostgreSQL | Elimina un motor de BD completo, evita escrituras duales, simplifica respaldos y brinda transacciones ACID entre resultados y estado. |
+| **Una base relacional por despliegue** | MongoDB + PostgreSQL | PostgreSQL o SQL Server concentran resultados y estados en una misma base y permiten actualizarlos en una transacción. |
 | **API + Hot-Folder + Conversor en Go** | Flask + microservicio gRPC aparte | Reduce RAM de ~115 MiB a ~13 MiB, elimina serialización de megabytes por gRPC y habilita streaming real en subidas y exportaciones CSV. |
 | **Worker único multi-modelo en Python** | 4 contenedores `worker_*` separados | Elimina 75% de lecturas/decodificaciones JPEG repetidas, comparte tensores `960×960`, permite limpieza atómica de temporales y escala con `--scale worker=N`. |
 | **`/shared-data` en `tmpfs` (single-host)** | MinIO / S3 local | Latencia de memoria (~0.05 ms vs 5–25 ms HTTP+disco por página) y 0 RAM fija extra. Si en el futuro se migra a Kubernetes multi-nodo, puede sustituirse por un adaptador S3/MinIO. |

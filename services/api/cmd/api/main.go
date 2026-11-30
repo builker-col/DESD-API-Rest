@@ -17,6 +17,26 @@ import (
 	"desd-api/internal/queue"
 )
 
+type apiStore interface {
+	httpapi.Store
+	hotfolder.Store
+	Close()
+}
+
+func openStore(ctx context.Context, cfg config.Config) (apiStore, error) {
+	switch cfg.DBEngine {
+	case config.Postgres:
+		if cfg.PostgresURI == "" {
+			return nil, fmt.Errorf("POSTGRES_URI es obligatoria para usar PostgreSQL")
+		}
+		return db.New(ctx, cfg.PostgresURI)
+	case config.SQLServer:
+		return db.NewSQLServer(ctx, cfg.SQLServerURI)
+	default:
+		return nil, fmt.Errorf("DB_ENGINE inválido: %q (use postgres o sqlserver)", cfg.DBEngine)
+	}
+}
+
 func runHealthcheck(addr string) int {
 	url := "http://127.0.0.1" + addr + "/health"
 	if len(addr) > 0 && addr[0] != ':' {
@@ -46,9 +66,9 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	store, err := db.New(ctx, cfg.PostgresURI)
+	store, err := openStore(ctx, cfg)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[api] Error conectando a PostgreSQL: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[api] Error inicializando la base de datos: %v\n", err)
 		os.Exit(1)
 	}
 	defer store.Close()

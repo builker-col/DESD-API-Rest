@@ -3,10 +3,7 @@ package db
 import (
 	"context"
 	"fmt"
-	"math/rand"
-	"net/netip"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -122,12 +119,9 @@ type FileReportRow struct {
 }
 
 type Store struct {
-	Pool *pgxpool.Pool
+	pool *pgxpool.Pool
 
-	ipMu        sync.RWMutex
-	ipExpiresAt time.Time
-	exactIPs    map[string]bool
-	cidrNets    []netip.Prefix
+	ipCache
 }
 
 func New(ctx context.Context, connStr string) (*Store, error) {
@@ -143,8 +137,8 @@ func New(ctx context.Context, connStr string) (*Store, error) {
 		pool, err = pgxpool.NewWithConfig(ctx, cfg)
 		if err == nil {
 			if pingErr := pool.Ping(ctx); pingErr == nil {
-				s := &Store{Pool: pool}
-				if schemaErr := s.EnsureSchema(ctx); schemaErr != nil {
+				s := &Store{pool: pool}
+				if schemaErr := s.ensureSchema(ctx); schemaErr != nil {
 					pool.Close()
 					return nil, schemaErr
 				}
@@ -165,112 +159,25 @@ func New(ctx context.Context, connStr string) (*Store, error) {
 }
 
 func (s *Store) Ping(ctx context.Context) error {
-	return s.Pool.Ping(ctx)
+	return s.pool.Ping(ctx)
 }
 
 func (s *Store) Close() {
-	if s.Pool != nil {
-		s.Pool.Close()
+	if s.pool != nil {
+		s.pool.Close()
 	}
 }
 
-func (s *Store) EnsureSchema(ctx context.Context) error {
-	stmts := []string{
-		`DO $$ BEGIN
-			CREATE TYPE resultstatusenum AS ENUM ('UPLOADING', 'PENDING', 'RUNNING', 'COMPLETED', 'FAILED');
-		EXCEPTION WHEN duplicate_object THEN null;
-		END $$;`,
-		`CREATE TABLE IF NOT EXISTS "user" (
-			id SERIAL PRIMARY KEY,
-			username VARCHAR(250) NOT NULL UNIQUE,
-			password VARCHAR(250) NOT NULL,
-			role VARCHAR(50) NOT NULL DEFAULT 'user',
-			is_admin BOOLEAN NOT NULL DEFAULT FALSE,
-			is_active BOOLEAN NOT NULL DEFAULT TRUE,
-			created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT NOW(),
-			updated_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT NOW()
-		);`,
-		`ALTER TABLE "user"
-			ADD COLUMN IF NOT EXISTS role VARCHAR(50) NOT NULL DEFAULT 'user';`,
-		`UPDATE "user" SET role = 'admin' WHERE is_admin = TRUE AND role <> 'admin';`,
-		`UPDATE "user" SET is_admin = TRUE WHERE role = 'admin' AND is_admin = FALSE;`,
-		`CREATE INDEX IF NOT EXISTS ix_user_username ON "user" (username);`,
-		`CREATE INDEX IF NOT EXISTS ix_user_role ON "user" (role);`,
-		`CREATE TABLE IF NOT EXISTS encargado_users (
-			encargado_id INTEGER NOT NULL REFERENCES "user"(id) ON DELETE CASCADE,
-			user_id INTEGER NOT NULL REFERENCES "user"(id) ON DELETE CASCADE,
-			created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT NOW(),
-			PRIMARY KEY (encargado_id, user_id),
-			CHECK (encargado_id <> user_id)
-		);`,
-		`CREATE INDEX IF NOT EXISTS ix_encargado_users_encargado_id ON encargado_users (encargado_id);`,
-		`CREATE INDEX IF NOT EXISTS ix_encargado_users_user_id ON encargado_users (user_id);`,
-		`CREATE TABLE IF NOT EXISTS allowed_ips (
-			id SERIAL PRIMARY KEY,
-			ip VARCHAR(250) NOT NULL UNIQUE,
-			is_active BOOLEAN NOT NULL DEFAULT TRUE,
-			created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT NOW(),
-			updated_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT NOW()
-		);`,
-		`CREATE TABLE IF NOT EXISTS result (
-			id SERIAL PRIMARY KEY,
-			collection_id VARCHAR(250) NOT NULL,
-			user_id INTEGER NOT NULL REFERENCES "user"(id),
-			created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT NOW(),
-			updated_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT NOW()
-		);`,
-		`CREATE INDEX IF NOT EXISTS ix_result_collection_id ON result (collection_id);`,
-		`CREATE INDEX IF NOT EXISTS ix_result_user_id ON result (user_id);`,
-		`CREATE TABLE IF NOT EXISTS result_status (
-			id SERIAL PRIMARY KEY,
-			result_id INTEGER NOT NULL REFERENCES result(id),
-			status resultstatusenum NOT NULL DEFAULT 'UPLOADING',
-			total_files INTEGER,
-			total_files_processed INTEGER DEFAULT 0,
-			total_items_expected INTEGER,
-			total_items_processed INTEGER NOT NULL DEFAULT 0,
-			models VARCHAR(250),
-			current_file VARCHAR(250),
-			last_updated TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT NOW()
-		);`,
-		`ALTER TABLE result_status
-			ADD COLUMN IF NOT EXISTS total_items_expected INTEGER,
-			ADD COLUMN IF NOT EXISTS total_items_processed INTEGER NOT NULL DEFAULT 0;`,
-		`CREATE TABLE IF NOT EXISTS result_item (
-			id SERIAL PRIMARY KEY,
-			result_id INTEGER REFERENCES result(id) ON DELETE CASCADE,
-			task_id VARCHAR(250) NOT NULL,
-			data JSONB NOT NULL,
-			created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT NOW()
-		);`,
-		`CREATE INDEX IF NOT EXISTS ix_result_item_result_id ON result_item (result_id);`,
-		`CREATE INDEX IF NOT EXISTS ix_result_item_task_id ON result_item (task_id);`,
-		`CREATE TABLE IF NOT EXISTS result_file (
-			id SERIAL PRIMARY KEY,
-			result_id INTEGER NOT NULL REFERENCES result(id) ON DELETE CASCADE,
-			task_id VARCHAR(250) NOT NULL,
-			filename VARCHAR(500) NOT NULL,
-			file_path TEXT NOT NULL DEFAULT '',
-			source VARCHAR(50) NOT NULL DEFAULT 'api',
-			pages INTEGER NOT NULL DEFAULT 0,
-			size_bytes BIGINT NOT NULL DEFAULT 0,
-			created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT NOW()
-		);`,
-		`CREATE INDEX IF NOT EXISTS ix_result_file_result_id ON result_file (result_id);`,
-		`CREATE INDEX IF NOT EXISTS ix_result_file_task_id ON result_file (task_id);`,
-	}
-
-	for _, stmt := range stmts {
-		if _, err := s.Pool.Exec(ctx, stmt); err != nil {
-			return fmt.Errorf("error ejecutando migración: %w", err)
-		}
+func (s *Store) ensureSchema(ctx context.Context) error {
+	if err := s.migrate(ctx); err != nil {
+		return err
 	}
 
 	var userCount int
-	if err := s.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM "user"`).Scan(&userCount); err == nil && userCount == 0 {
+	if err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM "user"`).Scan(&userCount); err == nil && userCount == 0 {
 		hash, err := bcrypt.GenerateFromPassword([]byte("admin"), 10)
 		if err == nil {
-			_, _ = s.Pool.Exec(ctx, `
+			_, _ = s.pool.Exec(ctx, `
 				INSERT INTO "user" (username, password, role, is_admin, is_active, created_at, updated_at)
 				VALUES ('admin', $1, 'admin', TRUE, TRUE, NOW(), NOW())
 				ON CONFLICT (username) DO NOTHING
@@ -279,8 +186,8 @@ func (s *Store) EnsureSchema(ctx context.Context) error {
 		}
 	}
 
-	for _, ip := range []string{"127.0.0.1", "::1", "172.16.0.0/12", "192.168.0.0/16", "10.0.0.0/8"} {
-		_, _ = s.Pool.Exec(ctx, `
+	for _, ip := range defaultAllowedIPs {
+		_, _ = s.pool.Exec(ctx, `
 			INSERT INTO allowed_ips (ip, is_active, created_at, updated_at)
 			VALUES ($1, TRUE, NOW(), NOW())
 			ON CONFLICT (ip) DO NOTHING
@@ -290,92 +197,24 @@ func (s *Store) EnsureSchema(ctx context.Context) error {
 	return nil
 }
 
-// --- IP Allowlist Cache ---
-
-func (s *Store) InvalidateIPCache() {
-	s.ipMu.Lock()
-	s.ipExpiresAt = time.Time{}
-	s.ipMu.Unlock()
-}
-
 func (s *Store) IsIPAllowed(ctx context.Context, rawIP string) (bool, error) {
-	ipStr := strings.TrimSpace(rawIP)
-	if ipStr == "" {
-		return false, nil
-	}
-
-	s.ipMu.RLock()
-	valid := time.Now().Before(s.ipExpiresAt)
-	exact := s.exactIPs
-	nets := s.cidrNets
-	s.ipMu.RUnlock()
-
-	if !valid {
-		if err := s.refreshIPCache(ctx); err != nil {
-			return false, err
-		}
-		s.ipMu.RLock()
-		exact = s.exactIPs
-		nets = s.cidrNets
-		s.ipMu.RUnlock()
-	}
-
-	if exact[ipStr] {
-		return true, nil
-	}
-	addr, err := netip.ParseAddr(ipStr)
-	if err != nil {
-		return false, nil
-	}
-	addr = addr.Unmap()
-	if exact[addr.String()] {
-		return true, nil
-	}
-	for _, pfx := range nets {
-		if pfx.Contains(addr) {
-			return true, nil
-		}
-	}
-	return false, nil
+	return s.ipCache.IsIPAllowed(ctx, rawIP, s.activeIPs)
 }
 
-func (s *Store) refreshIPCache(ctx context.Context) error {
-	rows, err := s.Pool.Query(ctx, `SELECT ip FROM allowed_ips WHERE is_active = TRUE`)
+func (s *Store) activeIPs(ctx context.Context) ([]string, error) {
+	rows, err := s.pool.Query(ctx, `SELECT ip FROM allowed_ips WHERE is_active = TRUE`)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer rows.Close()
-
-	exact := make(map[string]bool)
-	var nets []netip.Prefix
-	for rows.Next() {
-		var ip string
-		if err := rows.Scan(&ip); err != nil {
-			continue
-		}
-		ip = strings.TrimSpace(ip)
-		if strings.Contains(ip, "/") {
-			if pfx, err := netip.ParsePrefix(ip); err == nil {
-				nets = append(nets, pfx)
-			}
-		} else {
-			exact[ip] = true
-		}
-	}
-
-	s.ipMu.Lock()
-	s.exactIPs = exact
-	s.cidrNets = nets
-	s.ipExpiresAt = time.Now().Add(15 * time.Second)
-	s.ipMu.Unlock()
-	return rows.Err()
+	return scanIPs(rows)
 }
 
 // --- Users & Roles ---
 
 func (s *Store) GetUserByUsername(ctx context.Context, username string) (*User, error) {
 	var u User
-	err := s.Pool.QueryRow(ctx, `
+	err := s.pool.QueryRow(ctx, `
 		SELECT id, username, password, role, is_admin, is_active, created_at, updated_at
 		FROM "user" WHERE username = $1 LIMIT 1
 	`, username).Scan(&u.ID, &u.Username, &u.Password, &u.Role, &u.IsAdmin, &u.IsActive, &u.CreatedAt, &u.UpdatedAt)
@@ -397,7 +236,7 @@ func (s *Store) GetUserByUsername(ctx context.Context, username string) (*User, 
 
 func (s *Store) GetUserByID(ctx context.Context, id int) (*User, error) {
 	var u User
-	err := s.Pool.QueryRow(ctx, `
+	err := s.pool.QueryRow(ctx, `
 		SELECT id, username, password, role, is_admin, is_active, created_at, updated_at
 		FROM "user" WHERE id = $1 LIMIT 1
 	`, id).Scan(&u.ID, &u.Username, &u.Password, &u.Role, &u.IsAdmin, &u.IsActive, &u.CreatedAt, &u.UpdatedAt)
@@ -426,7 +265,7 @@ func (s *Store) ResolveUserID(ctx context.Context, username string) (int, error)
 		return u.ID, nil
 	}
 	var id int
-	err = s.Pool.QueryRow(ctx, `SELECT id FROM "user" ORDER BY id ASC LIMIT 1`).Scan(&id)
+	err = s.pool.QueryRow(ctx, `SELECT id FROM "user" ORDER BY id ASC LIMIT 1`).Scan(&id)
 	return id, err
 }
 
@@ -436,12 +275,12 @@ func (s *Store) ListUsers(ctx context.Context, roleFilter string) ([]User, error
 		err  error
 	)
 	if roleFilter != "" {
-		rows, err = s.Pool.Query(ctx, `
+		rows, err = s.pool.Query(ctx, `
 			SELECT id, username, password, role, is_admin, is_active, created_at, updated_at
 			FROM "user" WHERE role = $1 ORDER BY id ASC
 		`, roleFilter)
 	} else {
-		rows, err = s.Pool.Query(ctx, `
+		rows, err = s.pool.Query(ctx, `
 			SELECT id, username, password, role, is_admin, is_active, created_at, updated_at
 			FROM "user" ORDER BY id ASC
 		`)
@@ -474,7 +313,7 @@ func (s *Store) ListUsers(ctx context.Context, roleFilter string) ([]User, error
 		for id := range encargadoIdx {
 			encIDs = append(encIDs, id)
 		}
-		aRows, err := s.Pool.Query(ctx, `
+		aRows, err := s.pool.Query(ctx, `
 			SELECT encargado_id, user_id
 			FROM encargado_users
 			WHERE encargado_id = ANY($1)
@@ -511,7 +350,7 @@ func (s *Store) CreateUser(ctx context.Context, username, rawPassword, role stri
 	}
 	now := time.Now()
 	var u User
-	err = s.Pool.QueryRow(ctx, `
+	err = s.pool.QueryRow(ctx, `
 		INSERT INTO "user" (username, password, role, is_admin, is_active, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $6)
 		RETURNING id, username, password, role, is_admin, is_active, created_at, updated_at
@@ -552,7 +391,7 @@ func (s *Store) UpdateUser(ctx context.Context, id int, username, rawPassword, r
 	}
 	existing.UpdatedAt = time.Now()
 
-	err = s.Pool.QueryRow(ctx, `
+	err = s.pool.QueryRow(ctx, `
 		UPDATE "user"
 		SET username = $1, password = $2, role = $3, is_admin = $4, is_active = $5, updated_at = $6
 		WHERE id = $7
@@ -564,7 +403,7 @@ func (s *Store) UpdateUser(ctx context.Context, id int, username, rawPassword, r
 		return nil, err
 	}
 	if prevRole == RoleEncargado && existing.Role != RoleEncargado {
-		_, _ = s.Pool.Exec(ctx, `DELETE FROM encargado_users WHERE encargado_id = $1`, id)
+		_, _ = s.pool.Exec(ctx, `DELETE FROM encargado_users WHERE encargado_id = $1`, id)
 		existing.AssignedUserIDs = nil
 	} else if existing.IsRoleEncargado() {
 		if ids, err := s.GetAssignedUserIDs(ctx, id); err == nil {
@@ -579,7 +418,7 @@ func (s *Store) UpdateUserPassword(ctx context.Context, id int, rawPassword stri
 	if err != nil {
 		return false, err
 	}
-	tag, err := s.Pool.Exec(ctx, `
+	tag, err := s.pool.Exec(ctx, `
 		UPDATE "user"
 		SET password = $1, updated_at = $2
 		WHERE id = $3
@@ -588,14 +427,14 @@ func (s *Store) UpdateUserPassword(ctx context.Context, id int, rawPassword stri
 }
 
 func (s *Store) DeleteUser(ctx context.Context, id int) (bool, error) {
-	tag, err := s.Pool.Exec(ctx, `DELETE FROM "user" WHERE id = $1`, id)
+	tag, err := s.pool.Exec(ctx, `DELETE FROM "user" WHERE id = $1`, id)
 	return tag.RowsAffected() > 0, err
 }
 
 // --- Encargado <-> Users Assignments ---
 
 func (s *Store) GetAssignedUserIDs(ctx context.Context, encargadoID int) ([]int, error) {
-	rows, err := s.Pool.Query(ctx, `
+	rows, err := s.pool.Query(ctx, `
 		SELECT user_id FROM encargado_users WHERE encargado_id = $1 ORDER BY user_id ASC
 	`, encargadoID)
 	if err != nil {
@@ -614,7 +453,7 @@ func (s *Store) GetAssignedUserIDs(ctx context.Context, encargadoID int) ([]int,
 }
 
 func (s *Store) ListAssignedUsers(ctx context.Context, encargadoID int) ([]User, error) {
-	rows, err := s.Pool.Query(ctx, `
+	rows, err := s.pool.Query(ctx, `
 		SELECT u.id, u.username, u.password, u.role, u.is_admin, u.is_active, u.created_at, u.updated_at
 		FROM encargado_users eu
 		JOIN "user" u ON u.id = eu.user_id
@@ -654,7 +493,7 @@ func (s *Store) SetAssignedUsers(ctx context.Context, encargadoID int, userIDs [
 		}
 	}
 
-	tx, err := s.Pool.Begin(ctx)
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -693,7 +532,7 @@ func (s *Store) AssignUserToEncargado(ctx context.Context, encargadoID, userID i
 	if encargadoID == userID {
 		return fmt.Errorf("encargado cannot be assigned to themselves")
 	}
-	_, err := s.Pool.Exec(ctx, `
+	_, err := s.pool.Exec(ctx, `
 		INSERT INTO encargado_users (encargado_id, user_id, created_at)
 		VALUES ($1, $2, NOW())
 		ON CONFLICT (encargado_id, user_id) DO NOTHING
@@ -702,7 +541,7 @@ func (s *Store) AssignUserToEncargado(ctx context.Context, encargadoID, userID i
 }
 
 func (s *Store) UnassignUserFromEncargado(ctx context.Context, encargadoID, userID int) (bool, error) {
-	tag, err := s.Pool.Exec(ctx, `
+	tag, err := s.pool.Exec(ctx, `
 		DELETE FROM encargado_users WHERE encargado_id = $1 AND user_id = $2
 	`, encargadoID, userID)
 	return tag.RowsAffected() > 0, err
@@ -710,32 +549,20 @@ func (s *Store) UnassignUserFromEncargado(ctx context.Context, encargadoID, user
 
 func (s *Store) IsUserAssignedToEncargado(ctx context.Context, encargadoID, userID int) (bool, error) {
 	var exists bool
-	err := s.Pool.QueryRow(ctx, `
+	err := s.pool.QueryRow(ctx, `
 		SELECT EXISTS(SELECT 1 FROM encargado_users WHERE encargado_id = $1 AND user_id = $2)
 	`, encargadoID, userID).Scan(&exists)
 	return exists, err
 }
 
 func (s *Store) CanUserAccessOwner(ctx context.Context, viewer *User, ownerUserID int) (bool, error) {
-	if viewer == nil {
-		return false, nil
-	}
-	if viewer.IsRoleAdmin() {
-		return true, nil
-	}
-	if viewer.ID == ownerUserID {
-		return true, nil
-	}
-	if viewer.IsRoleEncargado() {
-		return s.IsUserAssignedToEncargado(ctx, viewer.ID, ownerUserID)
-	}
-	return false, nil
+	return canAccessOwner(ctx, viewer, ownerUserID, s.IsUserAssignedToEncargado)
 }
 
 // --- Allowed IPs ---
 
 func (s *Store) ListAllowedIPs(ctx context.Context) ([]AllowedIP, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT id, ip, is_active, created_at, updated_at FROM allowed_ips ORDER BY id ASC`)
+	rows, err := s.pool.Query(ctx, `SELECT id, ip, is_active, created_at, updated_at FROM allowed_ips ORDER BY id ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -753,7 +580,7 @@ func (s *Store) ListAllowedIPs(ctx context.Context) ([]AllowedIP, error) {
 
 func (s *Store) GetAllowedIP(ctx context.Context, id int) (*AllowedIP, error) {
 	var a AllowedIP
-	err := s.Pool.QueryRow(ctx, `SELECT id, ip, is_active, created_at, updated_at FROM allowed_ips WHERE id = $1`, id).
+	err := s.pool.QueryRow(ctx, `SELECT id, ip, is_active, created_at, updated_at FROM allowed_ips WHERE id = $1`, id).
 		Scan(&a.ID, &a.IP, &a.IsActive, &a.CreatedAt, &a.UpdatedAt)
 	if err == pgx.ErrNoRows {
 		return nil, nil
@@ -764,7 +591,7 @@ func (s *Store) GetAllowedIP(ctx context.Context, id int) (*AllowedIP, error) {
 func (s *Store) CreateAllowedIP(ctx context.Context, ip string, isActive bool) (*AllowedIP, error) {
 	now := time.Now()
 	var a AllowedIP
-	err := s.Pool.QueryRow(ctx, `
+	err := s.pool.QueryRow(ctx, `
 		INSERT INTO allowed_ips (ip, is_active, created_at, updated_at)
 		VALUES ($1, $2, $3, $3)
 		RETURNING id, ip, is_active, created_at, updated_at
@@ -787,7 +614,7 @@ func (s *Store) UpdateAllowedIP(ctx context.Context, id int, ip *string, isActiv
 		existing.IsActive = *isActive
 	}
 	existing.UpdatedAt = time.Now()
-	err = s.Pool.QueryRow(ctx, `
+	err = s.pool.QueryRow(ctx, `
 		UPDATE allowed_ips SET ip = $1, is_active = $2, updated_at = $3
 		WHERE id = $4
 		RETURNING id, ip, is_active, created_at, updated_at
@@ -799,7 +626,7 @@ func (s *Store) UpdateAllowedIP(ctx context.Context, id int, ip *string, isActiv
 }
 
 func (s *Store) DeleteAllowedIP(ctx context.Context, id int) (bool, error) {
-	tag, err := s.Pool.Exec(ctx, `DELETE FROM allowed_ips WHERE id = $1`, id)
+	tag, err := s.pool.Exec(ctx, `DELETE FROM allowed_ips WHERE id = $1`, id)
 	if err == nil {
 		s.InvalidateIPCache()
 	}
@@ -810,7 +637,7 @@ func (s *Store) DeleteAllowedIP(ctx context.Context, id int) (bool, error) {
 
 func (s *Store) TaskExists(ctx context.Context, taskID string) (bool, error) {
 	var id int
-	err := s.Pool.QueryRow(ctx, `SELECT id FROM result WHERE collection_id = $1 LIMIT 1`, taskID).Scan(&id)
+	err := s.pool.QueryRow(ctx, `SELECT id FROM result WHERE collection_id = $1 LIMIT 1`, taskID).Scan(&id)
 	if err == pgx.ErrNoRows {
 		return false, nil
 	}
@@ -818,28 +645,12 @@ func (s *Store) TaskExists(ctx context.Context, taskID string) (bool, error) {
 }
 
 func (s *Store) AllocateUniqueTaskID(ctx context.Context, requested string) (string, error) {
-	candidate := strings.TrimSpace(requested)
-	if candidate == "" {
-		candidate = fmt.Sprintf("task_%s_%04d", time.Now().Format("20060102_150405"), rand.Intn(10000))
-	}
-	exists, err := s.TaskExists(ctx, candidate)
-	if err != nil || !exists {
-		return candidate, err
-	}
-	base := candidate
-	for i := 0; i < 20; i++ {
-		candidate = fmt.Sprintf("%s_%s_%03d", base, time.Now().Format("150405"), rand.Intn(1000))
-		exists, err = s.TaskExists(ctx, candidate)
-		if err != nil || !exists {
-			return candidate, err
-		}
-	}
-	return fmt.Sprintf("%s_%d", base, time.Now().UnixNano()), nil
+	return allocateTaskID(ctx, requested, s.TaskExists)
 }
 
 func (s *Store) CreateTask(ctx context.Context, taskID string, userID int, totalFiles int, modelsCSV string) (int, error) {
 	now := time.Now()
-	tx, err := s.Pool.Begin(ctx)
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -871,7 +682,7 @@ func (s *Store) CreateTask(ctx context.Context, taskID string, userID int, total
 
 func (s *Store) FinalizeIngestion(ctx context.Context, resultID int, totalFiles int, expectedItems int) (string, error) {
 	var status string
-	err := s.Pool.QueryRow(ctx, `
+	err := s.pool.QueryRow(ctx, `
 		UPDATE result_status
 		SET total_files = $1,
 		    total_items_expected = $2,
@@ -890,7 +701,7 @@ func (s *Store) FinalizeIngestion(ctx context.Context, resultID int, totalFiles 
 }
 
 func (s *Store) SetTaskStatus(ctx context.Context, resultID int, status string, totalFiles int) error {
-	_, err := s.Pool.Exec(ctx, `
+	_, err := s.pool.Exec(ctx, `
 		UPDATE result_status
 		SET status = $1::resultstatusenum, total_files = $2, last_updated = $3
 		WHERE result_id = $4
@@ -900,7 +711,7 @@ func (s *Store) SetTaskStatus(ctx context.Context, resultID int, status string, 
 
 func (s *Store) GetTaskStatusString(ctx context.Context, taskID string) (string, error) {
 	var status string
-	err := s.Pool.QueryRow(ctx, `
+	err := s.pool.QueryRow(ctx, `
 		SELECT rs.status::text
 		FROM result_status rs
 		JOIN result r ON r.id = rs.result_id
@@ -914,15 +725,7 @@ func (s *Store) GetTaskStatusString(ctx context.Context, taskID string) (string,
 }
 
 func (s *Store) GetTaskByCollectionID(ctx context.Context, taskID string) (*Result, error) {
-	var r Result
-	var username *string
-	var rsID, rsResultID, rsItemsProc *int
-	var rsStatus *string
-	var rsTotalFiles, rsTotalFilesProc, rsItemsExp *int
-	var rsModels, rsCurrFile *string
-	var rsLastUpd *time.Time
-
-	err := s.Pool.QueryRow(ctx, `
+	r, err := scanTask(s.pool.QueryRow(ctx, `
 		SELECT r.id, r.collection_id, r.user_id, u.username, r.created_at, r.updated_at,
 		       rs.id, rs.result_id, rs.status::text, rs.total_files, rs.total_files_processed,
 		       rs.total_items_expected, rs.total_items_processed, rs.models, rs.current_file, rs.last_updated
@@ -931,38 +734,12 @@ func (s *Store) GetTaskByCollectionID(ctx context.Context, taskID string) (*Resu
 		LEFT JOIN result_status rs ON rs.result_id = r.id
 		WHERE r.collection_id = $1
 		LIMIT 1
-	`, taskID).Scan(
-		&r.ID, &r.CollectionID, &r.UserID, &username, &r.CreatedAt, &r.UpdatedAt,
-		&rsID, &rsResultID, &rsStatus, &rsTotalFiles, &rsTotalFilesProc,
-		&rsItemsExp, &rsItemsProc, &rsModels, &rsCurrFile, &rsLastUpd,
-	)
+	`, taskID))
 	if err == pgx.ErrNoRows {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
-	}
-	if username != nil {
-		r.Username = *username
-	}
-	if rsID != nil && rsStatus != nil {
-		st := &ResultStatus{
-			ID:                  *rsID,
-			ResultID:            *rsResultID,
-			Status:              *rsStatus,
-			TotalFiles:          rsTotalFiles,
-			TotalFilesProcessed: rsTotalFilesProc,
-			TotalItemsExpected:  rsItemsExp,
-			Models:              rsModels,
-			CurrentFile:         rsCurrFile,
-		}
-		if rsItemsProc != nil {
-			st.TotalItemsProcessed = *rsItemsProc
-		}
-		if rsLastUpd != nil {
-			st.LastUpdated = *rsLastUpd
-		}
-		r.Status = st
 	}
 	return &r, nil
 }
@@ -1024,7 +801,7 @@ func (s *Store) ListTasks(ctx context.Context, allowedUserIDs []int, statusFilte
 	}
 	query += fmt.Sprintf(" ORDER BY %s %s", col, dir)
 
-	rows, err := s.Pool.Query(ctx, query, args...)
+	rows, err := s.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1032,41 +809,9 @@ func (s *Store) ListTasks(ctx context.Context, allowedUserIDs []int, statusFilte
 
 	out := make([]Result, 0)
 	for rows.Next() {
-		var r Result
-		var username *string
-		var rsID, rsResultID, rsItemsProc *int
-		var rsStatus *string
-		var rsTotalFiles, rsTotalFilesProc, rsItemsExp *int
-		var rsModels, rsCurrFile *string
-		var rsLastUpd *time.Time
-		if err := rows.Scan(
-			&r.ID, &r.CollectionID, &r.UserID, &username, &r.CreatedAt, &r.UpdatedAt,
-			&rsID, &rsResultID, &rsStatus, &rsTotalFiles, &rsTotalFilesProc,
-			&rsItemsExp, &rsItemsProc, &rsModels, &rsCurrFile, &rsLastUpd,
-		); err != nil {
+		r, err := scanTask(rows)
+		if err != nil {
 			return nil, err
-		}
-		if username != nil {
-			r.Username = *username
-		}
-		if rsID != nil && rsStatus != nil {
-			st := &ResultStatus{
-				ID:                  *rsID,
-				ResultID:            *rsResultID,
-				Status:              *rsStatus,
-				TotalFiles:          rsTotalFiles,
-				TotalFilesProcessed: rsTotalFilesProc,
-				TotalItemsExpected:  rsItemsExp,
-				Models:              rsModels,
-				CurrentFile:         rsCurrFile,
-			}
-			if rsItemsProc != nil {
-				st.TotalItemsProcessed = *rsItemsProc
-			}
-			if rsLastUpd != nil {
-				st.LastUpdated = *rsLastUpd
-			}
-			r.Status = st
 		}
 		out = append(out, r)
 	}
@@ -1074,7 +819,7 @@ func (s *Store) ListTasks(ctx context.Context, allowedUserIDs []int, statusFilte
 }
 
 func (s *Store) DeleteTask(ctx context.Context, taskID string) error {
-	tx, err := s.Pool.Begin(ctx)
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
@@ -1104,7 +849,7 @@ func (s *Store) InsertResultFiles(ctx context.Context, resultID int, taskID stri
 	if len(files) == 0 {
 		return nil
 	}
-	tx, err := s.Pool.Begin(ctx)
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
@@ -1132,7 +877,7 @@ func (s *Store) UpdateResultFilesDir(ctx context.Context, taskID, dirPath string
 		return nil
 	}
 	dirPath = strings.TrimRight(dirPath, "/\\")
-	_, err := s.Pool.Exec(ctx, `
+	_, err := s.pool.Exec(ctx, `
 		UPDATE result_file
 		SET file_path = $1 || '/' || filename
 		WHERE task_id = $2
@@ -1263,23 +1008,11 @@ func (s *Store) ListFileReportRows(
 		ORDER BY processed_at DESC, task_id ASC, filename ASC
 	`
 
-	rows, err := s.Pool.Query(ctx, query, args...)
+	rows, err := s.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
-	out := make([]FileReportRow, 0)
-	for rows.Next() {
-		var r FileReportRow
-		if err := rows.Scan(
-			&r.UserID, &r.Username, &r.UserRole, &r.TaskID,
-			&r.Filename, &r.FilePath, &r.Source, &r.Models, &r.Status,
-			&r.Pages, &r.SizeBytes, &r.AlertsCount, &r.ProcessedAt,
-		); err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+	return scanFileReportRows(rows)
 }

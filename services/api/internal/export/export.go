@@ -12,9 +12,14 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-
-	"desd-api/internal/db"
 )
+
+type ResultStore interface {
+	HasResultItems(ctx context.Context, taskID string) (bool, error)
+	FirstResultItem(ctx context.Context, taskID string) ([]byte, error)
+	ResultItemKeys(ctx context.Context, taskID string) ([]string, error)
+	ForEachResultItem(ctx context.Context, taskID string, visit func([]byte) error) error
+}
 
 var problematicClasses = map[string]bool{
 	"inclinado":                true,
@@ -117,17 +122,17 @@ func decodeJSONMap(raw []byte) (map[string]any, error) {
 	return m, nil
 }
 
-func ResolveFieldnames(ctx context.Context, store *db.Store, taskID, formato string) ([]string, bool, error) {
+func ResolveFieldnames(ctx context.Context, store ResultStore, taskID, formato string) ([]string, bool, error) {
 	if formato == "no_tecnico" {
-		var one int
-		if err := store.Pool.QueryRow(ctx, `SELECT 1 FROM result_item WHERE task_id = $1 LIMIT 1`, taskID).Scan(&one); err != nil {
+		exists, err := store.HasResultItems(ctx, taskID)
+		if err != nil || !exists {
 			return nil, false, nil
 		}
 		return nonTechnicalOrder, true, nil
 	}
 
-	var firstRaw []byte
-	if err := store.Pool.QueryRow(ctx, `SELECT data FROM result_item WHERE task_id = $1 ORDER BY id ASC LIMIT 1`, taskID).Scan(&firstRaw); err != nil {
+	firstRaw, err := store.FirstResultItem(ctx, taskID)
+	if err != nil || firstRaw == nil {
 		return nil, false, nil
 	}
 	firstDoc, err := decodeJSONMap(firstRaw)
@@ -154,21 +159,13 @@ func ResolveFieldnames(ctx context.Context, store *db.Store, taskID, formato str
 		return append(fields, extras...), true, nil
 	}
 
-	rows, err := store.Pool.Query(ctx, `
-		SELECT DISTINCT jsonb_object_keys(data) AS k
-		FROM result_item WHERE task_id = $1
-	`, taskID)
+	keys, err := store.ResultItemKeys(ctx, taskID)
 	if err != nil {
 		return nil, false, err
 	}
-	defer rows.Close()
-
-	keySet := make(map[string]bool)
-	for rows.Next() {
-		var k string
-		if err := rows.Scan(&k); err == nil {
-			keySet[k] = true
-		}
+	keySet := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		keySet[k] = true
 	}
 
 	preferredDup := []string{"task_id", "filename", "pagina1", "pagina2", "similitud", "message"}
@@ -190,7 +187,7 @@ func ResolveFieldnames(ctx context.Context, store *db.Store, taskID, formato str
 	return append(fields, extras...), true, nil
 }
 
-func StreamCSV(ctx context.Context, store *db.Store, w io.Writer, taskID, formato string, fieldnames []string) error {
+func StreamCSV(ctx context.Context, store ResultStore, w io.Writer, taskID, formato string, fieldnames []string) error {
 	bw := bufio.NewWriterSize(w, 64*1024)
 	cw := csv.NewWriter(bw)
 
@@ -198,52 +195,35 @@ func StreamCSV(ctx context.Context, store *db.Store, w io.Writer, taskID, format
 		return err
 	}
 
-	rows, err := store.Pool.Query(ctx, `
-		SELECT data FROM result_item WHERE task_id = $1 ORDER BY id ASC
-	`, taskID)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-
 	record := make([]string, len(fieldnames))
-	for rows.Next() {
-		var raw []byte
-		if err := rows.Scan(&raw); err != nil {
-			return err
-		}
+	err := store.ForEachResultItem(ctx, taskID, func(raw []byte) error {
 		doc, err := decodeJSONMap(raw)
 		if err != nil {
-			continue
+			return nil
 		}
 
 		if formato == "no_tecnico" {
 			cls, _ := doc["nombre_clase"].(string)
 			if !problematicClasses[cls] {
-				continue
+				return nil
 			}
 			conf := parseConfidence(doc["confianza"])
 			if conf < 80.0 {
-				continue
+				return nil
 			}
 			record[0] = formatCSVCell(doc["task_id"])
 			record[1] = formatCSVCell(doc["nombre_archivo"])
 			record[2] = formatCSVCell(doc["pagina"])
 			record[3] = cls
 			record[4] = confidenceToLabel(conf)
-			if err := cw.Write(record); err != nil {
-				return err
-			}
-		} else {
-			for i, k := range fieldnames {
-				record[i] = formatCSVCell(doc[k])
-			}
-			if err := cw.Write(record); err != nil {
-				return err
-			}
+			return cw.Write(record)
 		}
-	}
-	if err := rows.Err(); err != nil {
+		for i, k := range fieldnames {
+			record[i] = formatCSVCell(doc[k])
+		}
+		return cw.Write(record)
+	})
+	if err != nil {
 		return err
 	}
 
@@ -254,7 +234,7 @@ func StreamCSV(ctx context.Context, store *db.Store, w io.Writer, taskID, format
 	return bw.Flush()
 }
 
-func ToFile(ctx context.Context, store *db.Store, taskID, formato, destPath string) (bool, error) {
+func ToFile(ctx context.Context, store ResultStore, taskID, formato, destPath string) (bool, error) {
 	fieldnames, ok, err := ResolveFieldnames(ctx, store, taskID, formato)
 	if err != nil || !ok {
 		return false, err

@@ -1,212 +1,155 @@
-from collections import OrderedDict
-from datetime import datetime
+import json
 import time
-from typing import Any, Dict, List
+from datetime import datetime, timezone
+from typing import Any
 
-from sqlalchemy import MetaData, create_engine, insert, select, text
-from sqlalchemy.engine import Engine
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import MetaData, and_, bindparam, case, cast, create_engine, func, insert, select, update
+from sqlalchemy.engine import Connection, make_url
 
 from config import Config
 
 
 class DatabaseService:
-    """Gestiona escritura en lote y contadores atómicos en PostgreSQL sin SELECT COUNT(*)."""
+    """Persiste resultados y actualiza el progreso de cada tarea en una sola transacción."""
 
     def __init__(self) -> None:
-        self.engine: Engine | None = None
-        self.metadata: MetaData | None = None
-        self.results_table = None
-        self.result_status_table = None
-        self.result_item_table = None
-        self.SessionLocal = None
-        self._result_pk_cache: OrderedDict[str, int] = OrderedDict()
+        self.sqlserver = Config.DB_ENGINE == "sqlserver"
+        if self.sqlserver:
+            if not Config.SQLSERVER_ODBC_URI or make_url(Config.SQLSERVER_ODBC_URI).drivername != "mssql+pyodbc":
+                raise ValueError("SQLSERVER_ODBC_URI debe usar el formato mssql+pyodbc://")
+            self.engine = create_engine(Config.SQLSERVER_ODBC_URI, pool_pre_ping=True, fast_executemany=True)
+        elif Config.DB_ENGINE == "postgres":
+            if not Config.POSTGRES_URI:
+                raise ValueError("POSTGRES_URI es obligatoria para usar PostgreSQL")
+            self.engine = create_engine(Config.POSTGRES_URI, pool_pre_ping=True)
+        else:
+            raise ValueError(f"DB_ENGINE no válido: {Config.DB_ENGINE}")
 
-        self.engine = create_engine(Config.POSTGRES_URI, future=True, pool_pre_ping=True)
-        self.metadata = MetaData()
-
+        schema = "dbo" if self.sqlserver else None
         required_tables = {"result", "result_status", "result_item"}
         required_status_cols = {"total_items_expected", "total_items_processed"}
-        max_attempts = 30
-        for attempt in range(1, max_attempts + 1):
-            assert self.metadata is not None and self.engine is not None
-            self.metadata.clear()
-            self.metadata.reflect(bind=self.engine)
-            existing = set(self.metadata.tables.keys())
-            missing = required_tables - existing
-            if not missing:
-                rs_cols = set(self.metadata.tables["result_status"].c.keys())
-                if required_status_cols.issubset(rs_cols):
-                    break
-                print(
-                    f"[DatabaseService] Esperando columnas atómicas en result_status (intento {attempt}/{max_attempts})...",
-                    flush=True,
-                )
-            else:
-                print(
-                    f"[DatabaseService] Tablas faltantes en Postgres {missing} (intento {attempt}/{max_attempts})...",
-                    flush=True,
-                )
+        for attempt in range(1, 31):
+            metadata = MetaData()
+            metadata.reflect(
+                bind=self.engine, schema=schema, only=lambda name, _: name in required_tables,
+                resolve_fks=False,
+            )
+            tables = {table.name: table for table in metadata.tables.values()}
+            if required_tables.issubset(tables) and required_status_cols.issubset(tables["result_status"].c.keys()):
+                break
+            if attempt == 30:
+                raise RuntimeError(f"El esquema de resultados en {Config.DB_ENGINE} está incompleto")
+            print(f"[DatabaseService] Esperando esquema en {Config.DB_ENGINE} (intento {attempt}/30)...", flush=True)
             time.sleep(2)
 
-        if not required_tables.issubset(set(self.metadata.tables.keys())):
-            raise RuntimeError(
-                "No se encontraron las tablas requeridas 'result', 'result_status' y 'result_item' en Postgres"
-            )
-
-        self.results_table = self.metadata.tables["result"]
-        self.result_status_table = self.metadata.tables["result_status"]
-        self.result_item_table = self.metadata.tables["result_item"]
-
-        self.SessionLocal = sessionmaker(bind=self.engine, future=True)
-
-    def _get_result_pk(self, session, task_id_str: str) -> int | None:
-        cached = self._result_pk_cache.get(task_id_str)
-        if cached is not None:
-            self._result_pk_cache.move_to_end(task_id_str)
-            return cached
-
-        stmt = select(self.results_table.c.id).where(
-            self.results_table.c.collection_id == task_id_str
+        self.results_table = tables["result"]
+        self.result_item_table = tables["result_item"]
+        status_table = tables["result_status"]
+        columns = status_table.c
+        processed = func.coalesce(columns.total_items_processed, 0) + bindparam("added")
+        files_processed = func.coalesce(columns.total_files_processed, 0)
+        file_index = bindparam("max_file_idx")
+        status = case(
+            (and_(columns.total_items_expected.is_not(None), processed >= columns.total_items_expected), "COMPLETED"),
+            else_="RUNNING",
         )
-        row = session.execute(stmt).first()
-        if not row:
-            return None
+        if not self.sqlserver:
+            # PostgreSQL stores this field as an enum. SQL Server stores it as a string.
+            status = cast(status, columns.status.type)
 
-        pk = row[0]
-        self._result_pk_cache[task_id_str] = pk
-        if len(self._result_pk_cache) > 1000:
-            self._result_pk_cache.popitem(last=False)
-        return pk
+        self.update_progress = (
+            update(status_table)
+            .where(columns.result_id == bindparam("result_pk"))
+            .values(
+                total_items_processed=processed,
+                total_files_processed=case((file_index > files_processed, file_index), else_=files_processed),
+                current_file=bindparam("filename"),
+                status=status,
+                last_updated=bindparam("updated_at", type_=columns.last_updated.type),
+            )
+        )
+        self.update_failed_page = self.update_progress.values(
+            current_file=func.coalesce(func.nullif(bindparam("filename"), ""), columns.current_file)
+        )
 
-    def flush_page_batch(self, records: List[Dict[str, Any]]) -> None:
-        """Persiste múltiples páginas en UNA sola transacción: 1 bulk INSERT + 1 UPDATE atómico por tarea."""
+    def _now(self) -> datetime:
+        if self.sqlserver:
+            return datetime.now(timezone.utc).replace(tzinfo=None)
+        return datetime.now()
+
+    def _get_result_pk(self, connection: Connection, task_id: str) -> int | None:
+        return connection.scalar(
+            select(self.results_table.c.id).where(self.results_table.c.collection_id == task_id)
+        )
+
+    def flush_page_batch(self, records: list[dict[str, Any]]) -> None:
+        """Inserta los resultados en lote y actualiza los contadores por tarea."""
         if not records:
             return
-        if self.SessionLocal is None:
-            raise RuntimeError("La fábrica de sesiones de base de datos no está inicializada")
 
-        now = datetime.now()
-        with self.SessionLocal() as session:
-            all_rows = []
-            task_agg: Dict[str, Dict[str, Any]] = {}
+        now = self._now()
+        all_rows = []
+        task_agg: dict[str, dict[str, Any]] = {}
+        for record in records:
+            items = record["items"]
+            if not items:
+                continue
 
-            for rec in records:
-                task_id_str = str(rec['task_id'])
-                items = rec['items']
-                if not items:
-                    continue
+            task_id = str(record["task_id"])
+            all_rows.extend({
+                "task_id": task_id,
+                "data": json.dumps(item, ensure_ascii=False, allow_nan=False) if self.sqlserver else item,
+                "created_at": now,
+            } for item in items)
 
-                result_pk = self._get_result_pk(session, task_id_str)
-                for item in items:
-                    all_rows.append({
-                        'result_id': result_pk,
-                        'task_id': task_id_str,
-                        'data': item,
-                        'created_at': now,
-                    })
+            agg = task_agg.setdefault(task_id, {"added": 0, "max_file_idx": 0, "filename": ""})
+            agg["added"] += len(items)
+            file_index = record.get("file_index") or 0
+            if file_index >= agg["max_file_idx"]:
+                agg["max_file_idx"] = file_index
+                agg["filename"] = record.get("current_file") or agg["filename"]
 
-                if result_pk is not None:
-                    agg = task_agg.get(task_id_str)
-                    if agg is None:
-                        task_agg[task_id_str] = {
-                            'result_pk': result_pk,
-                            'added': len(items),
-                            'max_file_index': rec.get('file_index') or 0,
-                            'current_file': rec.get('current_file') or '',
-                        }
-                    else:
-                        agg['added'] += len(items)
-                        fidx = rec.get('file_index') or 0
-                        if fidx >= agg['max_file_index']:
-                            agg['max_file_index'] = fidx
-                            agg['current_file'] = rec.get('current_file') or agg['current_file']
+        if not all_rows:
+            return
 
-            if all_rows:
-                session.execute(insert(self.result_item_table), all_rows)
+        with self.engine.begin() as connection:
+            result_ids = {task_id: self._get_result_pk(connection, task_id) for task_id in task_agg}
+            for row in all_rows:
+                row["result_id"] = result_ids[row["task_id"]]
+            connection.execute(insert(self.result_item_table), all_rows)
 
-            atomic_upd = text(
-                """
-                UPDATE result_status
-                SET total_items_processed = COALESCE(total_items_processed, 0) + :added,
-                    total_files_processed = GREATEST(COALESCE(total_files_processed, 0), :max_file_idx),
-                    current_file = :current_file,
-                    status = CASE
-                        WHEN total_items_expected IS NOT NULL
-                             AND (COALESCE(total_items_processed, 0) + :added) >= total_items_expected
-                            THEN 'COMPLETED'::resultstatusenum
-                        ELSE 'RUNNING'::resultstatusenum
-                    END,
-                    last_updated = :now
-                WHERE result_id = :result_pk
-                """
-            )
-            for agg in task_agg.values():
-                session.execute(
-                    atomic_upd,
-                    {
-                        'added': agg['added'],
-                        'max_file_idx': agg['max_file_index'],
-                        'current_file': agg['current_file'],
-                        'now': now,
-                        'result_pk': agg['result_pk'],
-                    },
+            # Lock status rows in a consistent order across worker replicas.
+            updates = sorted((pk, task_id) for task_id, pk in result_ids.items() if pk is not None)
+            for result_pk, task_id in updates:
+                connection.execute(
+                    self.update_progress,
+                    {**task_agg[task_id], "updated_at": now, "result_pk": result_pk},
                 )
-
-            session.commit()
 
     def record_failed_page(
         self,
         task_id: str,
         failed_items: int,
-        current_file: str = '',
+        current_file: str = "",
         file_index: int = 0,
     ) -> None:
-        """Avanza el contador atómico cuando una página va a DLQ para evitar que la tarea quede colgada en RUNNING."""
-        if failed_items <= 0 or self.SessionLocal is None:
+        """Avanza el progreso por los resultados esperados de una página enviada a DLQ."""
+        if failed_items <= 0:
             return
-        now = datetime.now()
-        with self.SessionLocal() as session:
-            result_pk = self._get_result_pk(session, str(task_id))
+        with self.engine.begin() as connection:
+            result_pk = self._get_result_pk(connection, str(task_id))
             if result_pk is None:
                 return
-            atomic_upd = text(
-                """
-                UPDATE result_status
-                SET total_items_processed = COALESCE(total_items_processed, 0) + :added,
-                    total_files_processed = GREATEST(COALESCE(total_files_processed, 0), :max_file_idx),
-                    current_file = COALESCE(NULLIF(:current_file, ''), current_file),
-                    status = CASE
-                        WHEN total_items_expected IS NOT NULL
-                             AND (COALESCE(total_items_processed, 0) + :added) >= total_items_expected
-                            THEN 'COMPLETED'::resultstatusenum
-                        ELSE 'RUNNING'::resultstatusenum
-                    END,
-                    last_updated = :now
-                WHERE result_id = :result_pk
-                """
-            )
-            session.execute(
-                atomic_upd,
+            connection.execute(
+                self.update_failed_page,
                 {
-                    'added': failed_items,
-                    'max_file_idx': file_index or 0,
-                    'current_file': current_file or '',
-                    'now': now,
-                    'result_pk': result_pk,
+                    "added": failed_items,
+                    "max_file_idx": file_index or 0,
+                    "filename": current_file or "",
+                    "updated_at": self._now(),
+                    "result_pk": result_pk,
                 },
             )
-            session.commit()
 
     def close(self) -> None:
-        try:
-            if self.engine is not None:
-                self.engine.dispose()
-        except Exception as exc:
-            print(f"[DatabaseService] Error cerrando motor de Postgres: {exc}")
-
-    def __del__(self) -> None:
-        try:
-            self.close()
-        except Exception:
-            pass
+        self.engine.dispose()

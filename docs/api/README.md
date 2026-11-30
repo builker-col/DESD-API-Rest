@@ -1,13 +1,13 @@
 # Referencia de la API REST v1 — DESD-API-Rest
 
-Documentación técnica completa de todos los endpoints expuestos por el servicio `api` (Go 1.23, puerto interno `5000`).
+Referencia de los endpoints del servicio `api` (Go 1.25, puerto interno `5000`). La API admite PostgreSQL y SQL Server. [Configuración del despliegue](../../README.md#inicio-rápido-quick-start)
 
 ---
 
 ## Seguridad y acceso
 
 ### 1. Control de acceso por IP / CIDR
-Todas las rutas (excepto `GET /health` y `OPTIONS`) validan la IP del cliente contra la tabla `allowed_ips` en PostgreSQL (con caché en memoria de 15s e invalidación inmediata al modificarla vía `/api/v1/admin/allowed_ips`).
+Todas las rutas (excepto `GET /health` y `OPTIONS`) validan la IP del cliente contra la tabla `allowed_ips` del motor configurado. La caché en memoria dura 15 segundos y se invalida al modificar la tabla mediante `/api/v1/admin/allowed_ips`.
 - Soporta IPs exactas (`127.0.0.1`, `::1`) y subredes CIDR (`172.16.0.0/12`, `192.168.0.0/16`).
 - Si hay proxy inverso, toma la primera IP de la cabecera `X-Forwarded-For`.
 - Si la IP no está autorizada, responde `403 Forbidden`.
@@ -49,7 +49,7 @@ Todos los errores responden JSON consistente: `{ "message": "<descripción>" }`.
 
 | Método | Ruta | Auth | Descripción |
 |---|---|---|---|
-| `GET` | `/health` | No (sin filtro IP) | Estado de salud de `api`, PostgreSQL y RabbitMQ |
+| `GET` | `/health` | No (sin filtro IP) | Estado del motor de base de datos configurado y de RabbitMQ |
 | `POST` | `/api/v1/auth` | No | Autenticación y emisión de JWT |
 | `POST` | `/api/v1/user` | No | Registro de nuevo usuario (no admin) |
 | `GET` / `PUT` / `DELETE` | `/api/v1/user` | JWT | Consultar, actualizar o eliminar el usuario autenticado |
@@ -75,11 +75,24 @@ Todos los errores responden JSON consistente: `{ "message": "<descripción>" }`.
 ### Healthcheck
 
 #### `GET /health`
-Verifica conectividad activa contra PostgreSQL y RabbitMQ.
+Comprueba la conectividad con la base de datos y RabbitMQ. La respuesta identifica el motor configurado con la clave `postgres` o `sqlserver`. Devuelve `200 OK` si ambas dependencias están disponibles. Si alguna falla, devuelve `503 Service Unavailable`, `"status": "degraded"` y `false` para la dependencia afectada.
+
+Ejemplo con PostgreSQL.
+
 ```json
 {
   "status": "ok",
   "postgres": true,
+  "rabbitmq": true
+}
+```
+
+Ejemplo con SQL Server.
+
+```json
+{
+  "status": "ok",
+  "sqlserver": true,
   "rabbitmq": true
 }
 ```
@@ -197,7 +210,7 @@ Elimina la tarea, su estado, todos los registros asociados en `result_item` y cu
 ### Exportación CSV en streaming
 
 #### `GET /api/v1/export/{task_id}`
-Transmite los resultados directo desde un cursor `pgx` de PostgreSQL hacia la respuesta HTTP (`Content-Type: text/csv; charset=utf-8`), sin archivos temporales y con uso constante de memoria.
+Lee los resultados fila por fila desde la base configurada y escribe la respuesta HTTP como `text/csv; charset=utf-8`. Las filas se leen en orden ascendente por `result_item.id`.
 
 - **Query params:**
   - `formato` *(opcional)*: `normal` *(defecto)* | `no_tecnico`
@@ -274,5 +287,5 @@ curl -H "Authorization: Bearer $ADMIN_TOKEN" \
 
 - [docs/api/endpoints-overview.mmd](endpoints-overview.mmd)
 - [docs/api/auth-flow.mmd](auth-flow.mmd)
-- [docs/api/er-model.mmd](er-model.mmd)
+- [Modelo de datos con los tipos de PostgreSQL](er-model.mmd). [Esquema de SQL Server](../../services/api/internal/db/migrations/sqlserver/001_initial.sql)
 - [docs/api/sequence-export.mmd](sequence-export.mmd)
