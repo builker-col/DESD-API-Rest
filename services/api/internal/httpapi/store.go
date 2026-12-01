@@ -12,6 +12,9 @@ type Store interface {
 	export.ResultStore
 
 	Ping(ctx context.Context) error
+	RecordActivity(ctx context.Context, event db.ActivityEvent) error
+	ListActivity(ctx context.Context, filter db.ActivityFilter) ([]db.ActivityEvent, error)
+	ProcessingStatistics(ctx context.Context, filter db.StatisticsFilter) ([]db.DailyUserProcessing, error)
 
 	GetUserByUsername(ctx context.Context, username string) (*db.User, error)
 	GetUserByID(ctx context.Context, id int) (*db.User, error)

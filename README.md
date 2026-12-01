@@ -20,6 +20,11 @@ Diseñada con una arquitectura políglota orientada a eventos (**Go 1.25 + Pytho
 - **API REST v1 (Go):** subidas `multipart/form-data` en streaming, autenticación JWT (HS256) con **control de acceso basado en roles (`admin`, `encargado`, `user`)**, control de acceso por IP/CIDR cacheado en memoria, seguimiento de estado en tiempo real, exportación CSV en streaming (`O(1)` en RAM) y **reporte Excel (`.xlsx`)** de archivos procesados y resumen por usuario.
 - **Hot-Folder local integrado:** carpeta vigilada (`hotfolder/inbox/`) activada por archivo trigger (`trigger.txt` o `trigger.json`), con auto-exportación atómica de CSV en `hotfolder/results/` y gestión automática de originales (`move`, `delete`, `keep`).
 
+### Estadísticas y bitácora
+
+- `GET /api/v1/report/statistics` muestra lotes, archivos y páginas por día y usuario. Los encargados consultan sus propios procesamientos y los de sus usuarios asignados.
+- `GET /api/v1/admin/activity` permite a los administradores consultar acciones registradas, filtrarlas por autor y fecha, y avanzar por páginas. [Referencia de estadísticas y bitácora](docs/api/README.md#estadísticas-y-bitácora)
+
 ### Roles y visibilidad
 - **`user`:** solo puede ver, consultar y exportar sus propios procesamientos.
 - **`encargado`:** puede ver, exportar y generar reportes Excel de sus propios procesamientos y los de los usuarios asignados a su cargo (`encargado_users`).
@@ -45,7 +50,7 @@ flowchart LR
 
     TMP[("/shared-data<br/>tmpfs 2 GB en RAM")]
     RMQ[("RabbitMQ 3<br/>queue_worker · queue_dude<br/>+ DLX/DLQ")]
-    DB[("PostgreSQL o SQL Server<br/>user · encargado_users<br/>result · result_file · result_item")]
+    DB[("PostgreSQL o SQL Server<br/>user · encargado_users<br/>result · result_file · result_item<br/>result_prediction · result_duplicate · activity_event")]
 
     subgraph Workers["Microservicios de Procesamiento (Python 3.12)"]
         W["services/worker<br/>4 modelos unificados<br/>Prefetch · ONNX / OpenVINO"]
@@ -167,10 +172,12 @@ curl -H "Authorization: Bearer $TOKEN" \
   "http://localhost:5000/api/v1/report/excel" -o reporte_archivos.xlsx
 ```
 
-### 5. Pruebas automatizadas E2E (RBAC y reporte Excel)
+### 5. Pruebas automatizadas
 ```bash
 API_BASE_URL=http://localhost:${API_PORT:-5000} python3 test/test_rbac.py
 ```
+
+La API también incluye pruebas de persistencia para verificar la bitácora y las estadísticas en ambos motores. [Configurar las pruebas de integración](services/api/README.md#pruebas-de-integración)
 
 ### Usar SQL Server con Docker Compose
 
@@ -201,7 +208,11 @@ API_BASE_URL=http://localhost:${API_PORT:-5000} python3 test/test_rbac.py
 
    Si `API_PORT` está definido solo en `.env`, usa ese valor en el comando `curl`.
 
-La API aplica las migraciones pendientes en cada arranque. En una base vacía crea todas las tablas y registra cada versión. Para comprobar el registro, ejecuta esta consulta en la base de la aplicación:
+En un despliegue SQL Server existente, actualiza primero todas las instancias de `worker` y `duplicate` y después la API. La migración de resultados instala un trigger en `result_item`; los servicios actualizados son compatibles con el esquema anterior y con el trigger. La cuenta que aplica la migración también necesita crear vistas y alterar `dbo.result_item`.
+
+La migración rellena `result_prediction` y `result_duplicate` con el historial y sincroniza las nuevas escrituras. Las exportaciones consultan las tablas de detalle y conservan `result_item.data` para respetar campos adicionales y formatos históricos.
+
+La API aplica las migraciones pendientes en cada arranque. En una base vacía crea todas las tablas y registra cada versión. La bitácora se incorpora en la versión `004` de SQL Server y en la `003` de PostgreSQL. Para comprobar el registro, ejecuta esta consulta en la base de la aplicación:
 
 ```sql
 SELECT version, applied_at

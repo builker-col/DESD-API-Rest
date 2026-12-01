@@ -9,6 +9,8 @@ graph LR
     F["GET/DELETE /api/v1/task/:task_id (RBAC)"]
     G["GET /api/v1/export/:task_id (RBAC CSV)"]
     R["GET /api/v1/report/excel (Admin/Encargado .xlsx)"]
+    S["GET /api/v1/report/statistics (Admin/Encargado)"]
+    L["GET /api/v1/admin/activity (Admin)"]
     ENC["GET /api/v1/encargado/users"]
     AD["Admin: /api/v1/admin/{user,encargado,task,allowed_ips}"]
     HF["Hot-Folder Watcher (/hotfolder/inbox)"]
@@ -28,6 +30,8 @@ graph LR
   HF --> Q2
   G -->|"lectura de resultados"| DB
   R -->|"consulta de archivos y alertas"| DB
+  S -->|"totales diarios por usuario"| DB
+  L -->|"consulta activity_event"| DB
   E --> DB
   F --> DB
   ENC --> DB

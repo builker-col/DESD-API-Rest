@@ -6,7 +6,8 @@ Binario estático compilado en **Go 1.25** (`CGO_ENABLED=0`) que concentra en un
 2. **Motor de conversión ultrarrápido** (`pdfimages -j`, `mutool draw` paralelo por bloques a `960px`, `libvips` SIMD para Multi-TIFF e imágenes grandes).
 3. **Ingesta en streaming** hacia `/shared-data` (`tmpfs`), registro de metadatos de archivo en `result_file` y publicación a RabbitMQ (`queue_worker` / `queue_dude` con DLQ).
 4. **Exportación CSV en streaming** desde PostgreSQL o SQL Server y **reporte Excel (`.xlsx`)** con `excelize/v2` (detalle de archivos procesados + resumen por usuario).
-5. **Hot-Folder Watcher integrado** (opcional vía `HOTFOLDER_ENABLED=true`).
+5. **Estadísticas diarias** por usuario y **bitácora administrativa** con filtros de fecha, autor y paginación.
+6. **Hot-Folder Watcher integrado** (opcional vía `HOTFOLDER_ENABLED=true`).
 
 ---
 
@@ -72,7 +73,31 @@ Para procesar documentos en SQL Server, configura también `DB_ENGINE=sqlserver`
 
 Para Docker Compose, consulta la [configuración de SQL Server externo](../../README.md#sql-server-externo) y el [diagnóstico de errores de URI y TLS](../../README.md#diagnóstico-del-arranque-con-sql-server).
 
-Para ejecutar la prueba de persistencia, define `DESD_TEST_SQLSERVER_URI` con la URI de una base dedicada a pruebas y ejecuta `go test -v ./internal/db` desde `services/api`.
+## Migración de actividad
+
+La API aplica `003_activity.sql` en PostgreSQL y `004_activity.sql` en SQL Server durante el arranque. Se crea `activity_event` con un índice por actor e ID, y se agregan índices de fecha y usuario sobre `result` para las estadísticas. La versión aplicada queda en `desd_schema_migrations` del esquema correspondiente. Los eventos se registran desde el arranque de esta versión. Las estadísticas usan los lotes existentes.
+
+En un despliegue SQL Server anterior a la migración de resultados, actualiza los dos consumidores antes de arrancar la API con las migraciones nuevas. [Orden de actualización en SQL Server](../../README.md#sql-server-externo)
+
+## Pruebas de integración
+
+Usa bases desechables de PostgreSQL y SQL Server. Las pruebas aplican migraciones y crean y eliminan sus propios datos. Desde `services/api`, configura ambas URI de prueba y ejecuta:
+
+```bash
+export DESD_TEST_POSTGRES_URI='postgresql://usuario:contraseña@localhost:5432/desd_test?sslmode=disable'
+export DESD_TEST_SQLSERVER_URI='sqlserver://usuario:contraseña@localhost:1433?database=desd_test&encrypt=true&TrustServerCertificate=true'
+go test -count=1 -v ./...
+```
+
+Para ejecutar la suite dentro de Docker, usa una red compartida con ambas bases y pon los nombres de sus contenedores en las URI:
+
+```bash
+docker run --rm --network desd-test -v "$PWD:/src:ro" -w /src \
+  -e DESD_TEST_POSTGRES_URI -e DESD_TEST_SQLSERVER_URI \
+  golang:1.25-bookworm go test -count=1 -v ./...
+```
+
+`TestActivityPersistence` cubre la persistencia de eventos, el cursor, los totales diarios y el recuento histórico de páginas. Si falta la URI de un motor, sus pruebas de integración se omiten.
 
 ## Healthcheck integrado
 

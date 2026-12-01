@@ -60,6 +60,8 @@ Todos los errores responden JSON consistente: `{ "message": "<descripción>" }`.
 | `GET` / `DELETE` | `/api/v1/task/{task_id}` | JWT | Consulta detalle (según rol) o elimina una tarea (propietario o `admin`) |
 | `GET` | `/api/v1/export/{task_id}` | JWT | Exporta resultados en streaming CSV (según permisos del rol) |
 | `GET` | `/api/v1/report/excel` | JWT (`admin` / `encargado`) | Descarga reporte Excel (`.xlsx`) de archivos procesados y resumen por usuario |
+| `GET` | `/api/v1/report/statistics` | JWT (`admin` / `encargado`) | Consulta totales diarios de procesamiento por usuario |
+| `GET` | `/api/v1/admin/activity` | JWT (`admin`) | Consulta la bitácora de acciones con paginación |
 | `GET` | `/api/v1/encargado/users` | JWT (`encargado` / `admin`) | Lista los usuarios asignados al encargado autenticado |
 | `GET` / `POST` / `PUT` / `DELETE` | `/api/v1/admin/user[/{user_id}]` | JWT (`admin`) | Administración completa de usuarios y roles (`admin`, `encargado`, `user`) |
 | `PUT` | `/api/v1/admin/user/{user_id}/password` | JWT (`admin`) | Restablecer la contraseña de cualquier usuario (`new_password`) |
@@ -96,6 +98,93 @@ Ejemplo con SQL Server.
   "rabbitmq": true
 }
 ```
+
+---
+
+### Estadísticas y bitácora
+
+Ambos endpoints aceptan estos filtros de fechas.
+
+| Parámetro | Descripción |
+|---|---|
+| `from` | Fecha inicial inclusiva en formato `YYYY-MM-DD`. Por defecto, 29 días antes de `to`. |
+| `to` | Fecha final inclusiva en formato `YYYY-MM-DD`. Por defecto, el día actual en el desplazamiento seleccionado. |
+| `tz_offset_minutes` | Desplazamiento fijo respecto de UTC entre `-840` y `840` minutos. Por defecto `0`. Para Colombia se usa `-300`. |
+
+Un rango invertido o un parámetro inválido devuelve `400 Bad Request`. Las dos respuestas incluyen `Cache-Control: no-store`.
+
+#### `GET /api/v1/report/statistics`
+
+Disponible para `admin` y `encargado`. El administrador puede consultar todos los usuarios. El encargado puede consultar su propio procesamiento y el de los usuarios asignados. Pedir un usuario fuera de su alcance devuelve `403 Forbidden`.
+
+- `user_id` y `user_ids` aceptan un identificador positivo y una lista separada por comas, respectivamente. Pueden combinarse.
+- `status` filtra por estado actual del lote. Valores admitidos `UPLOADING`, `PENDING`, `RUNNING`, `COMPLETED` y `FAILED`.
+
+La respuesta contiene una fila por día y usuario con lotes, ordenada por día y luego por ID de usuario. El día corresponde a la creación del lote, con el desplazamiento solicitado. `batches` cuenta todos los lotes incluidos en el filtro. `completed` y `failed` cuentan los que tienen esos estados. `files` y `pages` se toman de los archivos registrados. Para lotes históricos, se reconstruyen con el nombre y la página de cada resultado disponible, contando una vez cada página por archivo. Si faltan nombres, se usa el contador de archivos procesados de la tarea.
+
+```bash
+curl -fsS -G -H "Authorization: Bearer $TOKEN" \
+  --data-urlencode 'from=2026-11-01' --data-urlencode 'to=2026-11-30' \
+  --data-urlencode 'tz_offset_minutes=-300' --data-urlencode 'user_ids=2,3' \
+  'http://localhost:5000/api/v1/report/statistics'
+```
+
+```json
+{
+  "daily": [
+    {
+      "day": "2026-11-30",
+      "user_id": 2,
+      "username": "operador",
+      "batches": 3,
+      "completed": 2,
+      "failed": 1,
+      "files": 5,
+      "pages": 18
+    }
+  ]
+}
+```
+
+Si el filtro no encuentra lotes, devuelve `{"daily":[]}`.
+
+#### `GET /api/v1/admin/activity`
+
+Disponible para `admin`. `user_id` filtra por el autor de la acción. La respuesta contiene hasta 50 eventos en orden descendente de ID. Si incluye `next_before_id`, usa ese valor en `before_id` con los mismos filtros para obtener la siguiente página. Si no hay eventos, devuelve `{"events":[]}`.
+
+```bash
+curl -fsS -G -H "Authorization: Bearer $TOKEN" \
+  --data-urlencode 'user_id=2' --data-urlencode 'before_id=152' \
+  'http://localhost:5000/api/v1/admin/activity'
+```
+
+```json
+{
+  "events": [
+    {
+      "id": 151,
+      "occurred_at": "2026-11-30T16:48:00Z",
+      "actor_id": 2,
+      "actor_name": "operador",
+      "action": "csv_requested",
+      "target_id": "lote_2026_11",
+      "http_status": 200
+    }
+  ]
+}
+```
+
+| Acción | Operación registrada | `target_id` cuando aplica |
+|---|---|---|
+| `login` | Inicio de sesión exitoso | Omitido |
+| `audit_upload` | Solicitud de auditoría con modelos | ID de tarea |
+| `duplicate_upload` | Solicitud de detección de duplicados | ID de tarea |
+| `csv_requested` | Solicitud de exportación CSV | ID de tarea |
+| `excel_requested` | Solicitud del reporte Excel | Omitido |
+| `task_deleted` | Solicitud de eliminación de una tarea desde la ruta de usuario o de administración | ID de tarea |
+| `user_updated` / `user_role_changed` | Actualización por un administrador o cambio efectivo de rol | ID del usuario actualizado |
+
+Las operaciones protegidas se registran cuando llegan al controlador tras comprobar la autenticación y el rol de la ruta. El campo `http_status` permite distinguir el resultado de cada solicitud. La bitácora guarda el ID y nombre que tenía el autor al realizar la acción, incluso si luego cambia o se elimina su cuenta. Los eventos se registran desde que arranca la API con esta función. Las estadísticas pueden incluir lotes anteriores. Si falla la escritura de un evento, el error queda en el log de la API y se conserva la respuesta original.
 
 ---
 
@@ -210,7 +299,7 @@ Elimina la tarea, su estado, todos los registros asociados en `result_item` y cu
 ### Exportación CSV en streaming
 
 #### `GET /api/v1/export/{task_id}`
-Lee los resultados fila por fila desde la base configurada y escribe la respuesta HTTP como `text/csv; charset=utf-8`. Las filas se leen en orden ascendente por `result_item.id`.
+Lee los resultados fila por fila desde la base configurada y escribe la respuesta HTTP como `text/csv; charset=utf-8`. Las filas se leen en orden ascendente por `result_item.id`. Las tablas de detalle aportan los campos estructurados y `result_item.data` conserva los encabezados dinámicos, campos adicionales y formatos históricos.
 
 - **Query params:**
   - `formato` *(opcional)*: `normal` *(defecto)* | `no_tecnico`
@@ -287,5 +376,5 @@ curl -H "Authorization: Bearer $ADMIN_TOKEN" \
 
 - [docs/api/endpoints-overview.mmd](endpoints-overview.mmd)
 - [docs/api/auth-flow.mmd](auth-flow.mmd)
-- [Modelo de datos con los tipos de PostgreSQL](er-model.mmd). [Esquema de SQL Server](../../services/api/internal/db/migrations/sqlserver/001_initial.sql)
+- [Modelo de datos con los tipos de PostgreSQL](er-model.mmd). [Migraciones de SQL Server](../../services/api/internal/db/migrations/sqlserver)
 - [docs/api/sequence-export.mmd](sequence-export.mmd)

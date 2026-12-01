@@ -4,7 +4,9 @@ erDiagram
   USER ||--o{ ENCARGADO_USERS : assigned_to
   RESULT ||--|| RESULT_STATUS : tracks
   RESULT ||--o{ RESULT_FILE : registers
-  RESULT ||--o{ RESULT_ITEM : contains
+  RESULT o|--o{ RESULT_ITEM : contains
+  RESULT_ITEM ||--o| RESULT_PREDICTION : details
+  RESULT_ITEM ||--o| RESULT_DUPLICATE : details
 
   USER {
     int id PK
@@ -68,6 +70,35 @@ erDiagram
     int id PK
     int result_id FK "ON DELETE CASCADE"
     varchar task_id "indexado"
-    jsonb data "resultado de inferencia o duplicados"
+    jsonb data "JSON de compatibilidad"
     timestamp created_at
+  }
+
+  RESULT_PREDICTION {
+    int result_item_id PK,FK
+    text nombre_archivo
+    int pagina
+    text modelo
+    text nombre_clase
+    numeric confianza_pct
+    numeric tiempo_inferencia
+  }
+
+  RESULT_DUPLICATE {
+    int result_item_id PK,FK
+    text filename
+    int pagina1
+    int pagina2
+    numeric similitud
+    text message
+  }
+
+  ACTIVITY_EVENT {
+    bigint id PK
+    timestamptz occurred_at
+    int actor_id "ID registrado al realizar la acción"
+    varchar actor_name
+    varchar action
+    varchar target_id
+    smallint http_status
   }

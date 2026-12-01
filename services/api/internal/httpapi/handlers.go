@@ -47,19 +47,22 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/user", s.requireAuth(s.handleUserDelete))
 
 	// Worker & Duplicate
-	mux.HandleFunc("POST /api/v1/worker", s.requireAuth(s.handleWorkerUpload))
-	mux.HandleFunc("POST /api/v1/duplicate", s.requireAuth(s.handleDuplicateUpload))
+	mux.HandleFunc("POST /api/v1/worker", s.requireAuth(s.audit("audit_upload", s.handleWorkerUpload)))
+	mux.HandleFunc("POST /api/v1/duplicate", s.requireAuth(s.audit("duplicate_upload", s.handleDuplicateUpload)))
 
 	// Tasks
 	mux.HandleFunc("GET /api/v1/task", s.requireAuth(s.handleTaskList))
 	mux.HandleFunc("GET /api/v1/task/{task_id}", s.requireAuth(s.handleTaskGet))
-	mux.HandleFunc("DELETE /api/v1/task/{task_id}", s.requireAuth(s.handleTaskDelete))
+	mux.HandleFunc("DELETE /api/v1/task/{task_id}", s.requireAuth(s.audit("task_deleted", s.handleTaskDelete)))
 
 	// Streaming CSV Export
-	mux.HandleFunc("GET /api/v1/export/{task_id}", s.requireAuth(s.handleExportCSV))
+	mux.HandleFunc("GET /api/v1/export/{task_id}", s.requireAuth(s.audit("csv_requested", s.handleExportCSV)))
 
 	// Excel Report (Admin & Encargado)
-	mux.HandleFunc("GET /api/v1/report/excel", s.requireRoles(db.RoleAdmin, db.RoleEncargado)(s.handleReportExcel))
+	mux.HandleFunc("GET /api/v1/report/excel", s.requireRoles(db.RoleAdmin, db.RoleEncargado)(s.audit("excel_requested", s.handleReportExcel)))
+
+	mux.HandleFunc("GET /api/v1/report/statistics", s.requireRoles(db.RoleAdmin, db.RoleEncargado)(s.handleProcessingStatistics))
+	mux.HandleFunc("GET /api/v1/admin/activity", s.requireAdmin(s.handleActivityList))
 
 	// Encargado: Assigned users
 	mux.HandleFunc("GET /api/v1/encargado/users", s.requireRoles(db.RoleAdmin, db.RoleEncargado)(s.handleEncargadoUsersList))
@@ -68,7 +71,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/admin/user", s.requireAdmin(s.handleAdminUserList))
 	mux.HandleFunc("GET /api/v1/admin/user/{user_id}", s.requireAdmin(s.handleAdminUserGet))
 	mux.HandleFunc("POST /api/v1/admin/user", s.requireAdmin(s.handleAdminUserCreate))
-	mux.HandleFunc("PUT /api/v1/admin/user/{user_id}", s.requireAdmin(s.handleAdminUserUpdate))
+	mux.HandleFunc("PUT /api/v1/admin/user/{user_id}", s.requireAdmin(s.audit("user_updated", s.handleAdminUserUpdate)))
 	mux.HandleFunc("PUT /api/v1/admin/user/{user_id}/password", s.requireAdmin(s.handleAdminUserChangePassword))
 	mux.HandleFunc("DELETE /api/v1/admin/user/{user_id}", s.requireAdmin(s.handleAdminUserDelete))
 
@@ -81,7 +84,7 @@ func (s *Server) Routes() http.Handler {
 	// Admin: Tasks
 	mux.HandleFunc("GET /api/v1/admin/task", s.requireAdmin(s.handleAdminTaskList))
 	mux.HandleFunc("GET /api/v1/admin/task/{task_id}", s.requireAdmin(s.handleAdminTaskGet))
-	mux.HandleFunc("DELETE /api/v1/admin/task/{task_id}", s.requireAdmin(s.handleAdminTaskDelete))
+	mux.HandleFunc("DELETE /api/v1/admin/task/{task_id}", s.requireAdmin(s.audit("task_deleted", s.handleAdminTaskDelete)))
 
 	// Admin: Allowed IPs
 	mux.HandleFunc("GET /api/v1/admin/allowed_ips", s.requireAdmin(s.handleAdminIPList))
@@ -146,6 +149,7 @@ func (s *Server) handleAuth(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "Failed to generate token")
 		return
 	}
+	s.recordActivity(r.Context(), user, db.ActivityEvent{Action: "login", HTTPStatus: http.StatusOK})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"access_token": token,
 		"role":         user.EffectiveRole(),
@@ -378,6 +382,7 @@ func (s *Server) handleWorkerUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	activityTarget(r, taskID)
 	validFiles, totalPages, ingestedFiles := ingest.FilesStreaming(r.Context(), s.cfg, s.pub, taskID, models, false, inputs, nil)
 	if validFiles == 0 || totalPages == 0 {
 		_ = s.store.SetTaskStatus(r.Context(), resultID, "FAILED", 0)
@@ -441,6 +446,7 @@ func (s *Server) handleDuplicateUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	activityTarget(r, taskID)
 	validFiles, _, ingestedFiles := ingest.FilesStreaming(r.Context(), s.cfg, s.pub, taskID, []string{"dude"}, true, inputs, nil)
 	if validFiles == 0 {
 		_ = s.store.SetTaskStatus(r.Context(), resultID, "FAILED", 0)
@@ -630,6 +636,7 @@ func (s *Server) handleTaskDelete(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "Permission denied")
 		return
 	}
+	activityTarget(r, res.CollectionID)
 	if err := s.store.DeleteTask(r.Context(), taskID); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -659,6 +666,7 @@ func (s *Server) handleExportCSV(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	activityTarget(r, res.CollectionID)
 	formato := r.URL.Query().Get("formato")
 	if formato == "" {
 		formato = "normal"
@@ -773,7 +781,6 @@ func parseDateParam(raw string, endOfDay bool) (*time.Time, error) {
 }
 
 func (s *Server) handleReportExcel(w http.ResponseWriter, r *http.Request) {
-	viewer := currentUser(r)
 	q := r.URL.Query()
 
 	requestedIDs, err := parseRequestedUserIDs(q.Get("user_id"), q.Get("user_ids"))
@@ -802,18 +809,8 @@ func (s *Server) handleReportExcel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var assignedIDs []int
-	if viewer.IsRoleEncargado() {
-		assignedIDs, err = s.store.GetAssignedUserIDs(r.Context(), viewer.ID)
-		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-	}
-
-	allowedUserIDs, errStatus, errMsg := resolveReportUserScope(viewer, requestedIDs, assignedIDs)
-	if errStatus != 0 {
-		writeJSONError(w, errStatus, errMsg)
+	allowedUserIDs, ok := s.reportUserScope(w, r, requestedIDs)
+	if !ok {
 		return
 	}
 
@@ -967,10 +964,14 @@ func (s *Server) handleAdminUserUpdate(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "assigned_user_ids can only be set for users with role 'encargado'")
 		return
 	}
+	activityTarget(r, strconv.Itoa(id))
 	u, err := s.store.UpdateUser(r.Context(), id, body.Username, body.Password, newRole, body.IsActive)
 	if err != nil || u == nil {
 		writeJSONError(w, http.StatusBadRequest, "Failed to update user")
 		return
+	}
+	if u.EffectiveRole() != existing.EffectiveRole() {
+		activityAction(r, "user_role_changed")
 	}
 	if body.AssignedUserIDs != nil {
 		assigned, err := s.store.SetAssignedUsers(r.Context(), id, *body.AssignedUserIDs)
@@ -1179,6 +1180,7 @@ func (s *Server) handleAdminTaskDelete(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "Task ID not found")
 		return
 	}
+	activityTarget(r, res.CollectionID)
 	if err := s.store.DeleteTask(r.Context(), taskID); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return

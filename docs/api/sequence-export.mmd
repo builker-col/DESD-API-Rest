@@ -7,10 +7,11 @@ sequenceDiagram
   API->>DB: Comprueba que hay resultados para task_id
   DB-->>API: Hay resultados
   API-->>C: HTTP 200 (Content-Type: text/csv, Content-Disposition: attachment)
-  API->>DB: Consulta data de result_item por task_id, en orden de ID
+  API->>DB: Consulta tablas de detalle y JSON histórico por task_id, en orden de result_item.id
   loop Por cada fila (buffer de 64 KB)
-    DB-->>API: Datos JSON
+    DB-->>API: Detalle relacional y campos de compatibilidad
     API->>API: Filtra clases problemáticas y confianza >= 80%
     API->>API: Etiqueta confianza (muy probable / probable / quizás con error)
     API-->>C: Flush fragmento CSV
   end
+  API->>DB: Registra csv_requested con el estado HTTP

@@ -649,7 +649,7 @@ func (s *Store) AllocateUniqueTaskID(ctx context.Context, requested string) (str
 }
 
 func (s *Store) CreateTask(ctx context.Context, taskID string, userID int, totalFiles int, modelsCSV string) (int, error) {
-	now := time.Now()
+	now := time.Now().UTC()
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return 0, err

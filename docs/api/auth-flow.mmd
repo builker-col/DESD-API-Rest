@@ -14,11 +14,13 @@ sequenceDiagram
   DB-->>API: Usuario (hash bcrypt, role, is_active)
   API->>API: bcrypt.CompareHashAndPassword + verifica is_active
   API->>API: Firma JWT HS256 (sub=user.id, exp=24h)
+  API->>DB: Registra login exitoso en activity_event
   API-->>C: 200 {access_token, role, user}
 
-  C->>API: GET /api/v1/task o GET /api/v1/report/excel (Bearer JWT)
+  C->>API: GET /api/v1/task, /api/v1/report/excel o /api/v1/report/statistics (Bearer JWT)
   API->>CACHE: IsIPAllowed(client_ip)
   API->>API: Valida firma HS256, expiración y is_active
-  API->>DB: Resuelve alcance por rol (admin: todos | encargado: propios + encargado_users | user: propios)
+  API->>API: Reportes disponibles para admin y encargado
+  API->>DB: Resuelve alcance de tareas (admin: todos | encargado: propios + asignados | user: propios)
   DB-->>API: Registros filtrados por alcance
   API-->>C: 200 JSON / Excel .xlsx (o 403 si excede alcance)

@@ -10,10 +10,10 @@ Docker Compose coordina **cuatro contenedores de aplicación y mensajería**. Lo
 
 | Servicio | Tecnología | Rol | Estado / Escalado |
 |---|---|---|---|
-| `api` | **Go 1.25** (`net/http`, `pgx/v5`, `go-mssqldb`, `amqp091-go`, `excelize/v2`) | API REST v1, Auth JWT + RBAC (`admin`, `encargado`, `user`), CIDR allowlist, Hot-Folder local, conversión de documentos, exportación CSV en streaming y reporte Excel (`.xlsx`) | Stateless HTTP + watcher singleton (`HOTFOLDER_ENABLED`) |
+| `api` | **Go 1.25** (`net/http`, `pgx/v5`, `go-mssqldb`, `amqp091-go`, `excelize/v2`) | API REST v1, Auth JWT + RBAC (`admin`, `encargado`, `user`), CIDR allowlist, Hot-Folder local, conversión de documentos, exportación CSV en streaming, reporte Excel (`.xlsx`), estadísticas y bitácora | Stateless HTTP + watcher singleton (`HOTFOLDER_ENABLED`) |
 | `worker` | **Python 3.12** (`onnxruntime`, `openvino`, `opencv`, `SQLAlchemy`) | Inferencia paralela de los 4 modelos (`cude`, `rode`, `legibility`, `tilde`) con prefetch de 3 etapas | Escalable horizontalmente (`--scale worker=N`) |
 | `duplicate` | **Python 3.12** (`imagehash`, `scikit-image`, `opencv`, `SQLAlchemy`) | Detección de páginas duplicadas (pHash paralelo + SSIM `512px`) | Escalable horizontalmente (`--scale duplicate=N`) |
-| Base de datos | **PostgreSQL 16 o SQL Server 2022** | Persiste usuarios, IPs, tareas, estados y resultados | PostgreSQL externo mediante `POSTGRES_URI`. SQL Server externo mediante `SQLSERVER_URI` y `SQLSERVER_ODBC_URI`, con variante local de desarrollo |
+| Base de datos | **PostgreSQL 16 o SQL Server 2022** | Persiste usuarios, IPs, tareas, estados, resultados y eventos de actividad | PostgreSQL externo mediante `POSTGRES_URI`. SQL Server externo mediante `SQLSERVER_URI` y `SQLSERVER_ODBC_URI`, con variante local de desarrollo |
 | `rabbitmq` | **RabbitMQ 3 Management** | Bus de mensajería duradero con Dead-Letter Exchange (`desd.dlx`) | Colas `queue_worker`, `queue_dude` + `*_dlq` |
 
 La API aplica las migraciones al iniciar. Compose espera a que la API pase su chequeo de salud antes de iniciar los workers. [Configuración de las bases de datos](../README.md#inicio-rápido-quick-start)
@@ -45,7 +45,8 @@ sequenceDiagram
     RMQ->>W: Entrega mensaje (prefetch=8)
     W->>TMP: Etapa 1 (Prefetch): cv2.imread + blobFromImage (960/640)
     W->>W: Etapa 2 (Inferencia): 4 modelos en paralelo con tensores compartidos
-    W->>DB: Inserta el lote en result_item y actualiza el progreso en una transacción
+    W->>DB: Inserta en result_item y actualiza el progreso en una transacción
+    Note right of DB: El trigger también guarda el detalle en result_prediction
     W->>TMP: Elimina JPEG y directorio vacío (os.rmdir)
     W->>RMQ: basic_ack (thread-safe)
     API->>DB: FinalizeIngestion (UPDATE atómico expected = total, status = COMPLETED si ya terminó)
@@ -83,7 +84,9 @@ Para soportar streaming real (el worker puede terminar antes o después de que l
 
 ## 4. Modelo de datos
 
-Ambos motores usan las mismas entidades. PostgreSQL almacena los resultados en `JSONB` y el estado en un enum. SQL Server usa `nvarchar(max)` con validación `ISJSON` para los resultados y `varchar` con una restricción `CHECK` para los estados. El siguiente diagrama muestra los tipos de PostgreSQL. [Migraciones PostgreSQL](../services/api/internal/db/migrations/postgres) · [Migraciones SQL Server](../services/api/internal/db/migrations/sqlserver)
+Ambos motores usan las mismas entidades. `result` representa el lote, `result_status` guarda progreso, `result_file` registra los archivos y `result_item` identifica cada fila de resultado y su orden. La escritura en `result_item.data` sincroniza `result_prediction` o `result_duplicate` mediante un trigger. La API lee el detalle relacional y utiliza el JSON para preservar los formatos históricos de las exportaciones.
+
+PostgreSQL almacena el JSON en `JSONB` y el estado en un enum. SQL Server usa `nvarchar(max)` con validación `ISJSON` y `varchar` con una restricción `CHECK` para los estados. [Modelo de datos](api/er-model.mmd) · [Migraciones PostgreSQL](../services/api/internal/db/migrations/postgres) · [Migraciones SQL Server](../services/api/internal/db/migrations/sqlserver)
 
 ```mermaid
 erDiagram
@@ -92,74 +95,111 @@ erDiagram
     USER ||--o{ ENCARGADO_USERS : assigned_to
     RESULT ||--|| RESULT_STATUS : tracks
     RESULT ||--o{ RESULT_FILE : registers
-    RESULT ||--o{ RESULT_ITEM : contains
+    RESULT o|--o{ RESULT_ITEM : contains
+    RESULT_ITEM ||--o| RESULT_PREDICTION : details
+    RESULT_ITEM ||--o| RESULT_DUPLICATE : details
 
     USER {
-        int id PK
-        varchar username UK
-        varchar password "bcrypt hash"
-        varchar role "admin|encargado|user"
-        boolean is_admin
-        boolean is_active
-        timestamp created_at
-        timestamp updated_at
+      int id PK
+      varchar username UK
+      varchar password "bcrypt hash"
+      varchar role "admin|encargado|user"
+      boolean is_admin
+      boolean is_active
+      timestamp created_at
+      timestamp updated_at
     }
 
     ENCARGADO_USERS {
-        int encargado_id PK,FK "ON DELETE CASCADE"
-        int user_id PK,FK "ON DELETE CASCADE"
-        timestamp created_at
+      int encargado_id PK,FK "ON DELETE CASCADE"
+      int user_id PK,FK "ON DELETE CASCADE"
+      timestamp created_at
     }
 
     ALLOWED_IPS {
-        int id PK
-        varchar ip UK "IP exacta o CIDR"
-        boolean is_active
-        timestamp created_at
-        timestamp updated_at
+      int id PK
+      varchar ip UK "IP exacta o CIDR"
+      boolean is_active
+      timestamp created_at
+      timestamp updated_at
     }
 
     RESULT {
-        int id PK
-        varchar collection_id "task_id indexado"
-        int user_id FK
-        timestamp created_at
-        timestamp updated_at
+      int id PK
+      varchar collection_id "task_id indexado"
+      int user_id FK
+      timestamp created_at
+      timestamp updated_at
     }
 
     RESULT_STATUS {
-        int id PK
-        int result_id FK
-        resultstatusenum status "UPLOADING|PENDING|RUNNING|COMPLETED|FAILED"
-        int total_files
-        int total_files_processed
-        int total_items_expected "NULL durante streaming"
-        int total_items_processed "contador atómico"
-        varchar models
-        varchar current_file
-        timestamp last_updated
+      int id PK
+      int result_id FK
+      resultstatusenum status "UPLOADING|PENDING|RUNNING|COMPLETED|FAILED"
+      int total_files
+      int total_files_processed
+      int total_items_expected "NULL durante streaming"
+      int total_items_processed "contador atómico"
+      varchar models
+      varchar current_file
+      timestamp last_updated
     }
 
     RESULT_FILE {
-        int id PK
-        int result_id FK "ON DELETE CASCADE"
-        varchar task_id "indexado"
-        varchar filename
-        text file_path "ruta origen o destino"
-        varchar source "api|hotfolder"
-        int pages
-        bigint size_bytes
-        timestamp created_at
+      int id PK
+      int result_id FK "ON DELETE CASCADE"
+      varchar task_id "indexado"
+      varchar filename
+      text file_path "ruta origen o destino"
+      varchar source "api|hotfolder"
+      int pages
+      bigint size_bytes
+      timestamp created_at
     }
 
     RESULT_ITEM {
-        int id PK
-        int result_id FK "ON DELETE CASCADE"
-        varchar task_id "indexado"
-        jsonb data "resultado de inferencia o duplicados"
-        timestamp created_at
+      int id PK
+      int result_id FK "ON DELETE CASCADE"
+      varchar task_id "indexado"
+      jsonb data "JSON de compatibilidad"
+      timestamp created_at
+    }
+
+    RESULT_PREDICTION {
+      int result_item_id PK,FK
+      text nombre_archivo
+      int pagina
+      text modelo
+      text nombre_clase
+      numeric confianza_pct
+      numeric tiempo_inferencia
+    }
+
+    RESULT_DUPLICATE {
+      int result_item_id PK,FK
+      text filename
+      int pagina1
+      int pagina2
+      numeric similitud
+      text message
+    }
+
+    ACTIVITY_EVENT {
+      bigint id PK
+      timestamptz occurred_at
+      int actor_id "ID registrado al realizar la acción"
+      varchar actor_name
+      varchar action
+      varchar target_id
+      smallint http_status
     }
 ```
+
+### Bitácora y estadísticas
+
+La API registra en `activity_event` los inicios de sesión exitosos y las solicitudes seleccionadas que llegan a su controlador, junto con su estado HTTP. El ID y nombre del autor se guardan como los tenía al realizar la acción. La bitácora comienza con la versión `003` en PostgreSQL y la `004` en SQL Server. Los errores de escritura se registran en el log de la API.
+
+Las estadísticas agrupan `result`, `result_status` y `result_file` por fecha de creación del lote y usuario. Para tareas históricas sin archivos registrados consultan `result_item` y deduplican predicciones de una misma página. La migración crea los índices de `result` por fecha y por usuario más fecha. [Contrato HTTP](api/README.md#estadísticas-y-bitácora)
 
 ---
 
