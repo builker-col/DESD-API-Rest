@@ -15,7 +15,11 @@ Microservicio en **Python 3.12** que consume tareas desde RabbitMQ (`queue_dude`
 
 ---
 
-## Formato de resultados (`result_item.data`)
+## Persistencia de resultados
+
+Cada hallazgo o mensaje de archivo se guarda en `result_item.data`. El trigger sincroniza su detalle en `result_duplicate` en la misma transacción.
+
+### Formato JSON de escritura
 
 - **Cuando se encuentran duplicados:**
 ```json

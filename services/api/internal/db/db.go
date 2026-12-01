@@ -951,23 +951,31 @@ func (s *Store) ListFileReportRows(
 			` + whereClause + `
 		),
 		item_alerts AS (
-			SELECT ri.task_id,
-			       LOWER(COALESCE(ri.data->>'nombre_archivo', ri.data->>'filename', '')) AS fname,
+			SELECT ri.task_id, item.fname,
 			       COUNT(*) FILTER (
-			           WHERE (
-			               ri.data->>'nombre_clase' IN ('inclinado', 'rotado', 'con corte de informacion', 'no legible')
-			               AND COALESCE(
-			                   NULLIF(regexp_replace(COALESCE(ri.data->>'confianza', '0'), '[^0-9.]', '', 'g'), '')::double precision,
-			                   0
-			               ) >= 80.0
-			           ) OR (
-			               ri.data ? 'similitud'
-			           )
+			           WHERE (CASE WHEN item.class IN ('inclinado', 'rotado', 'con corte de informacion', 'no legible')
+			                       THEN item.confidence >= 80.0 ELSE false END)
+			              OR duplicate.similitud IS NOT NULL OR ri.data ? 'similitud'
 			       )::int AS alerts_count,
-			       COUNT(DISTINCT ri.data->>'pagina')::int AS distinct_pages
+			       COUNT(DISTINCT item.page)::int AS distinct_pages
 			FROM result_item ri
 			JOIN filtered_tasks ft ON ft.task_id = ri.task_id
-			GROUP BY ri.task_id, LOWER(COALESCE(ri.data->>'nombre_archivo', ri.data->>'filename', ''))
+			LEFT JOIN result_prediction prediction ON prediction.result_item_id = ri.id
+			LEFT JOIN result_duplicate duplicate ON duplicate.result_item_id = ri.id
+			CROSS JOIN LATERAL (
+			    SELECT LOWER(COALESCE(prediction.nombre_archivo, duplicate.filename,
+			                          ri.data->>'nombre_archivo', ri.data->>'filename', '')) AS fname,
+			           COALESCE(prediction.nombre_clase, ri.data->>'nombre_clase') AS class,
+			           CASE WHEN prediction.pagina::text = ri.data->>'pagina' THEN prediction.pagina::text
+			                ELSE ri.data->>'pagina' END AS page,
+			           CASE WHEN prediction.confianza_pct >= 0
+			                     AND round(prediction.confianza_pct, 2)::text || '%' = ri.data->>'confianza'
+			                THEN prediction.confianza_pct
+			                ELSE COALESCE(NULLIF(regexp_replace(COALESCE(ri.data->>'confianza', '0'),
+			                                                      '[^0-9.]', '', 'g'), '')::double precision, 0)
+			           END AS confidence
+			) item
+			GROUP BY ri.task_id, item.fname
 		)
 		SELECT ft.user_id,
 		       ft.username,

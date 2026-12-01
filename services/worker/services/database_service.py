@@ -116,7 +116,8 @@ class DatabaseService:
             result_ids = {task_id: self._get_result_pk(connection, task_id) for task_id in task_agg}
             for row in all_rows:
                 row["result_id"] = result_ids[row["task_id"]]
-            connection.execute(insert(self.result_item_table), all_rows)
+            # SQL Server rejects OUTPUT without INTO on tables with a trigger.
+            connection.execute(insert(self.result_item_table).inline(), all_rows)
 
             # Lock status rows in a consistent order across worker replicas.
             updates = sorted((pk, task_id) for task_id, pk in result_ids.items() if pk is not None)

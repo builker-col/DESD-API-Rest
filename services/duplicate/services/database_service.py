@@ -70,7 +70,8 @@ class DatabaseService:
             result_id = connection.scalar(self._result_id(task_id))
             for row in rows:
                 row["result_id"] = result_id
-            connection.execute(insert(self.result_item_table), rows)
+            # SQL Server rejects OUTPUT without INTO on tables with a trigger.
+            connection.execute(insert(self.result_item_table).inline(), rows)
 
     def update_result_status(self, result_id: Any, **kwargs: Any) -> None:
         """Actualiza campos de result_status a partir del identificador de la tarea."""

@@ -4,7 +4,19 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 )
+
+const sqlServerResultExport = `
+		SELECT %s item.data, prediction.nombre_archivo, prediction.pagina, prediction.modelo,
+		       prediction.nombre_clase, prediction.confianza_pct, prediction.tiempo_inferencia,
+		       duplicate.filename, duplicate.pagina1, duplicate.pagina2, duplicate.similitud, duplicate.message
+		FROM dbo.result_item item
+		LEFT JOIN dbo.result_prediction prediction ON prediction.result_item_id = item.id
+		LEFT JOIN dbo.result_duplicate duplicate ON duplicate.result_item_id = item.id
+		WHERE item.task_id = @p1
+		ORDER BY item.id
+	`
 
 func (s *SQLServerStore) HasResultItems(ctx context.Context, taskID string) (bool, error) {
 	var one int
@@ -16,10 +28,7 @@ func (s *SQLServerStore) HasResultItems(ctx context.Context, taskID string) (boo
 }
 
 func (s *SQLServerStore) FirstResultItem(ctx context.Context, taskID string) ([]byte, error) {
-	var raw []byte
-	err := s.pool.QueryRowContext(ctx, `
-		SELECT TOP (1) data FROM dbo.result_item WHERE task_id = @p1 ORDER BY id ASC
-	`, taskID).Scan(&raw)
+	raw, err := scanResultExport(s.pool.QueryRowContext(ctx, fmt.Sprintf(sqlServerResultExport, "TOP (1)"), taskID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -50,17 +59,15 @@ func (s *SQLServerStore) ResultItemKeys(ctx context.Context, taskID string) ([]s
 }
 
 func (s *SQLServerStore) ForEachResultItem(ctx context.Context, taskID string, visit func([]byte) error) error {
-	rows, err := s.pool.QueryContext(ctx, `
-		SELECT data FROM dbo.result_item WHERE task_id = @p1 ORDER BY id ASC
-	`, taskID)
+	rows, err := s.pool.QueryContext(ctx, fmt.Sprintf(sqlServerResultExport, ""), taskID)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 
 	for rows.Next() {
-		var raw []byte
-		if err := rows.Scan(&raw); err != nil {
+		raw, err := scanResultExport(rows)
+		if err != nil {
 			return err
 		}
 		if err := visit(raw); err != nil {
