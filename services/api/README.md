@@ -24,9 +24,9 @@ services/api/
     ├── config/              # Carga y validación de variables de entorno
     ├── db/                  # Adaptadores pgx/v5 y go-mssqldb, migraciones y caché CIDR
     ├── queue/               # Publicador AMQP persistente + declaración DLX/DLQ
-    ├── converter/           # pdfimages -j, mutool paralelo, pdftoppm fallback, libvips
+    ├── converter/           # pdfimages -j, mutool paralelo, pdftoppm fallback, libvips y metadatos (ExifTool/Poppler/MuPDF)
     ├── ingest/              # Pool de goroutines para PDF, TIFF, JPG/PNG y ZIP en streaming
-    ├── export/              # Streaming CSV (normal y no_tecnico) a HTTP o archivo atómico
+    ├── export/              # Streaming CSV (normal y no_tecnico) y CSV de metadatos de archivo
     ├── hotfolder/           # Watcher de trigger.txt / trigger.json y gestión de lotes
     └── httpapi/             # Handlers REST v1, middleware CORS/IP/JWT y GET /health
 ```
@@ -78,6 +78,19 @@ Para Docker Compose, consulta la [configuración de SQL Server externo](../../RE
 La API aplica `003_activity.sql` en PostgreSQL y `004_activity.sql` en SQL Server durante el arranque. Se crea `activity_event` con un índice por actor e ID, y se agregan índices de fecha y usuario sobre `result` para las estadísticas. La versión aplicada queda en `desd_schema_migrations` del esquema correspondiente. Los eventos se registran desde el arranque de esta versión. Las estadísticas usan los lotes existentes.
 
 En un despliegue SQL Server anterior a la migración de resultados, actualiza los dos consumidores antes de arrancar la API con las migraciones nuevas. [Orden de actualización en SQL Server](../../README.md#sql-server-externo)
+
+## Metadatos de archivos
+
+La API registra los metadatos de los originales en `result_file` para cargas por API y Hot-Folder. En un ZIP se registra cada archivo aceptado. La imagen Docker incluye ExifTool para JPG, PNG y TIFF, y usa Poppler y MuPDF para PDF.
+
+| Columna | Valor |
+|---|---|
+| `file_format` | Formato detectado en el contenido. Valores `pdf`, `tiff`, `jpeg` y `png`. |
+| `dpi_x` y `dpi_y` | Resolución horizontal y vertical original. En PDF se toma de las imágenes incrustadas. Si las resoluciones difieren dentro de un mismo archivo, ambos valores quedan en `NULL`. |
+| `has_ocr` | Indica si se detectó texto invisible en una página PDF con imágenes. El texto nativo de un PDF digital queda fuera de este criterio. |
+| `compression` | Códec de imagen, por ejemplo `jpeg`, `deflate`, `lzw` o `ccitt-g4`. En un PDF corresponde a las imágenes incrustadas. Si se detecta más de un códec, se guarda `mixed`. |
+
+Los valores que no se pueden determinar quedan en `NULL`. La migración conserva el historial y deja en `NULL` sus metadatos. Versiones `004` en PostgreSQL y `005` en SQL Server. [Descarga CSV de metadatos](../../docs/api/README.md#csv-de-metadatos-por-lote)
 
 ## Pruebas de integración
 

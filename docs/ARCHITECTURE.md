@@ -10,7 +10,7 @@ Docker Compose coordina **cuatro contenedores de aplicación y mensajería**. Lo
 
 | Servicio | Tecnología | Rol | Estado / Escalado |
 |---|---|---|---|
-| `api` | **Go 1.25** (`net/http`, `pgx/v5`, `go-mssqldb`, `amqp091-go`, `excelize/v2`) | API REST v1, Auth JWT + RBAC (`admin`, `encargado`, `user`), CIDR allowlist, Hot-Folder local, conversión de documentos, exportación CSV en streaming, reporte Excel (`.xlsx`), estadísticas y bitácora | Stateless HTTP + watcher singleton (`HOTFOLDER_ENABLED`) |
+| `api` | **Go 1.25** (`net/http`, `pgx/v5`, `go-mssqldb`, `amqp091-go`, `excelize/v2`) | API REST v1, Auth JWT + RBAC (`admin`, `encargado`, `user`), CIDR allowlist, Hot-Folder local, conversión de documentos, extracción de metadatos de archivo (`ExifTool`, Poppler, MuPDF), exportación CSV de resultados y metadatos, reporte Excel (`.xlsx`), estadísticas y bitácora | Stateless HTTP + watcher singleton (`HOTFOLDER_ENABLED`) |
 | `worker` | **Python 3.12** (`onnxruntime`, `openvino`, `opencv`, `SQLAlchemy`) | Inferencia paralela de los 4 modelos (`cude`, `rode`, `legibility`, `tilde`) con prefetch de 3 etapas | Escalable horizontalmente (`--scale worker=N`) |
 | `duplicate` | **Python 3.12** (`imagehash`, `scikit-image`, `opencv`, `SQLAlchemy`) | Detección de páginas duplicadas (pHash paralelo + SSIM `512px`) | Escalable horizontalmente (`--scale duplicate=N`) |
 | Base de datos | **PostgreSQL 16 o SQL Server 2022** | Persiste usuarios, IPs, tareas, estados, resultados y eventos de actividad | PostgreSQL externo mediante `POSTGRES_URI`. SQL Server externo mediante `SQLSERVER_URI` y `SQLSERVER_ODBC_URI`, con variante local de desarrollo |
@@ -63,6 +63,7 @@ La conversión elige automáticamente el camino más rápido por tipo de documen
 2. **PDF vectorial, texto o mixto:** divide las páginas en bloques (`CONVERTER_PDF_CHUNK_SIZE=8`) y ejecuta `mutool draw -q -w 960 -h 960` en goroutines paralelas (con fallback automático a `pdftoppm -scale-to 960`). Cada bloque publica inmediatamente sus páginas en RabbitMQ.
 3. **TIFF y Multi-TIFF:** lee el conteo con `vipsheader -f n-pages` y convierte cada página en paralelo con `vips thumbnail "archivo.tif[page=N]" ... 960` usando `libjpeg-turbo` SIMD (**sin `tiffsplit` ni archivos temporales**).
 4. **Imágenes JPG/PNG grandes (>300 KB o PNG):** `vips thumbnail` con shrink-on-load DCT directo a `960px`; JPEGs pequeños se copian directo a `tmpfs`.
+5. **Inspección de metadatos originales (`metadata.go`, `pdf_metadata.go`):** durante la ingesta (API y Hot-Folder, incluyendo archivos internos de ZIP), la API inspecciona formato, resolución (`dpi_x`, `dpi_y`), presencia de capa OCR invisible en PDF (`has_ocr`) y códec de compresión (`compression`) mediante `exiftool` (JPG/PNG/TIFF) y `pdfimages`/`mutool` (PDF), y persiste los valores en `result_file`.
 
 ### 3.2 Worker multi-modelo con pipeline solapado de 3 etapas (`services/worker`)
 - **Decodificación y tensores compartidos:** una página se lee y decodifica del `tmpfs` **una sola vez**. Los modelos `cude`, `rode` y `legibility` comparten exactamente el mismo tensor `1×3×960×960` generado con `cv2.dnn.blobFromImage` (C++/SIMD, sin copias `float64`), y `tilde` recibe `1×3×640×640`.
@@ -154,6 +155,11 @@ erDiagram
       varchar source "api|hotfolder"
       int pages
       bigint size_bytes
+      varchar file_format "pdf|tiff|jpeg|png"
+      float dpi_x "resolución horizontal"
+      float dpi_y "resolución vertical"
+      boolean has_ocr "texto invisible en PDF"
+      varchar compression "jpeg|deflate|lzw|mixed|..."
       timestamp created_at
     }
 
@@ -200,6 +206,10 @@ erDiagram
 La API registra en `activity_event` los inicios de sesión exitosos y las solicitudes seleccionadas que llegan a su controlador, junto con su estado HTTP. El ID y nombre del autor se guardan como los tenía al realizar la acción. La bitácora comienza con la versión `003` en PostgreSQL y la `004` en SQL Server. Los errores de escritura se registran en el log de la API.
 
 Las estadísticas agrupan `result`, `result_status` y `result_file` por fecha de creación del lote y usuario. Para tareas históricas sin archivos registrados consultan `result_item` y deduplican predicciones de una misma página. La migración crea los índices de `result` por fecha y por usuario más fecha. [Contrato HTTP](api/README.md#estadísticas-y-bitácora)
+
+### Metadatos de archivos
+
+Las columnas `file_format`, `dpi_x`, `dpi_y`, `has_ocr` y `compression` en `result_file` se incorporan con la migración `004` en PostgreSQL y `005` en SQL Server, conservando el historial en `NULL`. La API expone su descarga por lote en `GET /api/v1/export/{task_id}/metadata` y registra el evento `metadata_csv_requested` en `activity_event`. [CSV de metadatos](api/README.md#csv-de-metadatos-por-lote) · [Detalle de extracción](../services/api/README.md#metadatos-de-archivos)
 
 ---
 

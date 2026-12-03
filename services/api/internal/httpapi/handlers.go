@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -57,6 +58,7 @@ func (s *Server) Routes() http.Handler {
 
 	// Streaming CSV Export
 	mux.HandleFunc("GET /api/v1/export/{task_id}", s.requireAuth(s.audit("csv_requested", s.handleExportCSV)))
+	mux.HandleFunc("GET /api/v1/export/{task_id}/metadata", s.requireAuth(s.audit("metadata_csv_requested", s.handleFileMetadataCSV)))
 
 	// Excel Report (Admin & Encargado)
 	mux.HandleFunc("GET /api/v1/report/excel", s.requireRoles(db.RoleAdmin, db.RoleEncargado)(s.audit("excel_requested", s.handleReportExcel)))
@@ -394,14 +396,21 @@ func (s *Server) handleWorkerUpload(w http.ResponseWriter, r *http.Request) {
 		dbFiles := make([]db.ResultFile, 0, len(ingestedFiles))
 		for _, f := range ingestedFiles {
 			dbFiles = append(dbFiles, db.ResultFile{
-				Filename:  f.Filename,
-				FilePath:  f.FilePath,
-				Source:    "api",
-				Pages:     f.Pages,
-				SizeBytes: f.SizeBytes,
+				Filename:    f.Filename,
+				FilePath:    f.FilePath,
+				Source:      "api",
+				Pages:       f.Pages,
+				SizeBytes:   f.SizeBytes,
+				FileFormat:  f.Metadata.Format,
+				DPIX:        f.Metadata.DPIX,
+				DPIY:        f.Metadata.DPIY,
+				HasOCR:      f.Metadata.HasOCR,
+				Compression: f.Metadata.Compression,
 			})
 		}
-		_ = s.store.InsertResultFiles(r.Context(), resultID, taskID, dbFiles)
+		if err := s.store.InsertResultFiles(r.Context(), resultID, taskID, dbFiles); err != nil {
+			fmt.Printf("[ingest] Error guardando archivos de %s: %v\n", taskID, err)
+		}
 	}
 
 	if _, err := s.store.FinalizeIngestion(r.Context(), resultID, validFiles, totalPages*len(models)); err != nil {
@@ -458,14 +467,21 @@ func (s *Server) handleDuplicateUpload(w http.ResponseWriter, r *http.Request) {
 		dbFiles := make([]db.ResultFile, 0, len(ingestedFiles))
 		for _, f := range ingestedFiles {
 			dbFiles = append(dbFiles, db.ResultFile{
-				Filename:  f.Filename,
-				FilePath:  f.FilePath,
-				Source:    "api",
-				Pages:     f.Pages,
-				SizeBytes: f.SizeBytes,
+				Filename:    f.Filename,
+				FilePath:    f.FilePath,
+				Source:      "api",
+				Pages:       f.Pages,
+				SizeBytes:   f.SizeBytes,
+				FileFormat:  f.Metadata.Format,
+				DPIX:        f.Metadata.DPIX,
+				DPIY:        f.Metadata.DPIY,
+				HasOCR:      f.Metadata.HasOCR,
+				Compression: f.Metadata.Compression,
 			})
 		}
-		_ = s.store.InsertResultFiles(r.Context(), resultID, taskID, dbFiles)
+		if err := s.store.InsertResultFiles(r.Context(), resultID, taskID, dbFiles); err != nil {
+			fmt.Printf("[ingest] Error guardando archivos de %s: %v\n", taskID, err)
+		}
 	}
 
 	taskDir := filepath.Join(s.cfg.SharedDataDir, taskID)
@@ -645,28 +661,36 @@ func (s *Server) handleTaskDelete(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) handleExportCSV(w http.ResponseWriter, r *http.Request) {
+func (s *Server) exportableTask(w http.ResponseWriter, r *http.Request) *db.Result {
 	taskID := r.PathValue("task_id")
 	res, err := s.store.GetTaskByCollectionID(r.Context(), taskID)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
+		return nil
 	}
 	if res == nil {
 		writeJSONError(w, http.StatusNotFound, "Task ID not found")
-		return
+		return nil
 	}
 	allowed, err := s.store.CanUserAccessOwner(r.Context(), currentUser(r), res.UserID)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
+		return nil
 	}
 	if !allowed {
 		writeJSONError(w, http.StatusForbidden, "Permission denied")
-		return
+		return nil
 	}
 
 	activityTarget(r, res.CollectionID)
+	return res
+}
+
+func (s *Server) handleExportCSV(w http.ResponseWriter, r *http.Request) {
+	if s.exportableTask(w, r) == nil {
+		return
+	}
+	taskID := r.PathValue("task_id")
 	formato := r.URL.Query().Get("formato")
 	if formato == "" {
 		formato = "normal"
@@ -688,6 +712,26 @@ func (s *Server) handleExportCSV(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 
 	_ = export.StreamCSV(r.Context(), s.store, w, taskID, formato, fieldnames)
+}
+
+func (s *Server) handleFileMetadataCSV(w http.ResponseWriter, r *http.Request) {
+	task := s.exportableTask(w, r)
+	if task == nil {
+		return
+	}
+	files, err := s.store.ListResultFileMetadata(r.Context(), task.ID)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "Failed to load file metadata")
+		return
+	}
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{
+		"filename": task.CollectionID + "_metadatos.csv",
+	}))
+	if err := export.WriteFileMetadataCSV(w, task.CollectionID, files); err != nil {
+		fmt.Printf("[export] Error escribiendo metadatos de %s: %v\n", task.CollectionID, err)
+	}
 }
 
 func parseRequestedUserIDs(rawSingle, rawCSV string) ([]int, error) {

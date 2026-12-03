@@ -46,5 +46,6 @@ type Store interface {
 	ListTasks(ctx context.Context, allowedUserIDs []int, statusFilter, orderType, orderBy string) ([]db.Result, error)
 	DeleteTask(ctx context.Context, taskID string) error
 	InsertResultFiles(ctx context.Context, resultID int, taskID string, files []db.ResultFile) error
+	ListResultFileMetadata(ctx context.Context, resultID int) ([]db.ResultFile, error)
 	ListFileReportRows(ctx context.Context, allowedUserIDs []int, statusFilter string, fromTime, toTime *time.Time) ([]db.FileReportRow, error)
 }

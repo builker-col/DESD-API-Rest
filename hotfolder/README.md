@@ -78,7 +78,7 @@ export=normal
 - **Archivos CSV:** se escriben atómicamente (`.tmp` → `.csv`) en `hotfolder/results/`:
   - `<task_id>.csv` (formato `normal`)
   - `<task_id>_no_tecnico.csv` (formato `no_tecnico`, filtrado a hallazgos problemáticos con confianza `>= 80%`)
-- **Visibilidad en API REST:** todos los lotes procesados por hot-folder quedan registrados en PostgreSQL bajo el `user` configurado, por lo que pueden consultarse y descargarse también desde `GET /api/v1/task` y `GET /api/v1/export/{task_id}`.
+- **Visibilidad en API REST:** todos los lotes procesados por hot-folder quedan registrados en la base de datos configurada bajo el `user` configurado (incluyendo metadatos de archivo en `result_file`), por lo que pueden consultarse y descargarse también desde `GET /api/v1/task`, `GET /api/v1/export/{task_id}` y `GET /api/v1/export/{task_id}/metadata`.
 - **Aislamiento de fallos:** si un archivo dentro de un lote de 100 documentos está corrupto, se mueve únicamente ese archivo a `hotfolder/failed/<task_id>/` con el detalle en `error.txt`, y los otros 99 se procesan con normalidad.
 
 Plantilla lista para copiar: [trigger.example.txt](trigger.example.txt).

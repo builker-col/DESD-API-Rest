@@ -219,9 +219,11 @@ func (s *SQLServerStore) InsertResultFiles(ctx context.Context, resultID int, ta
 			src = "api"
 		}
 		_, err := tx.ExecContext(ctx, `
-			INSERT INTO dbo.result_file (result_id, task_id, filename, file_path, source, pages, size_bytes, created_at)
-			VALUES (@p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8)
-		`, resultID, taskID, f.Filename, f.FilePath, src, f.Pages, f.SizeBytes, now)
+			INSERT INTO dbo.result_file (result_id, task_id, filename, file_path, source, pages, size_bytes, created_at,
+			                         file_format, dpi_x, dpi_y, has_ocr, compression)
+			VALUES (@p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9, @p10, @p11, @p12, @p13)
+		`, resultID, taskID, f.Filename, f.FilePath, src, f.Pages, f.SizeBytes, now,
+			f.FileFormat, f.DPIX, f.DPIY, f.HasOCR, f.Compression)
 		if err != nil {
 			return err
 		}

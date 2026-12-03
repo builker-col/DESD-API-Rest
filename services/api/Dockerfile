@@ -15,6 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     mupdf-tools \
     poppler-utils \
     libvips-tools \
+    libimage-exiftool-perl \
     ca-certificates \
     tzdata \
     && rm -rf /var/lib/apt/lists/*

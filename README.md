@@ -17,7 +17,7 @@ Diseñada con una arquitectura políglota orientada a eventos (**Go 1.25 + Pytho
 | **`dude`** (`duplicate`) | Detección de páginas duplicadas | pHash + SSIM (`512px`) | Pares `(pagina1, pagina2, similitud)` |
 
 ### Modos de ingesta y control de acceso
-- **API REST v1 (Go):** subidas `multipart/form-data` en streaming, autenticación JWT (HS256) con **control de acceso basado en roles (`admin`, `encargado`, `user`)**, control de acceso por IP/CIDR cacheado en memoria, seguimiento de estado en tiempo real, exportación CSV en streaming (`O(1)` en RAM) y **reporte Excel (`.xlsx`)** de archivos procesados y resumen por usuario.
+- **API REST v1 (Go):** subidas `multipart/form-data` en streaming, autenticación JWT (HS256) con **control de acceso basado en roles (`admin`, `encargado`, `user`)**, control de acceso por IP/CIDR cacheado en memoria, seguimiento de estado en tiempo real, extracción y descarga CSV de **metadatos de archivo** (`formato`, `dpi_x`, `dpi_y`, `tiene_ocr`, `compresion`), exportación CSV en streaming (`O(1)` en RAM) y **reporte Excel (`.xlsx`)** de archivos procesados y resumen por usuario.
 - **Hot-Folder local integrado:** carpeta vigilada (`hotfolder/inbox/`) activada por archivo trigger (`trigger.txt` o `trigger.json`), con auto-exportación atómica de CSV en `hotfolder/results/` y gestión automática de originales (`move`, `delete`, `keep`).
 
 ### Estadísticas y bitácora
@@ -44,8 +44,8 @@ flowchart LR
     subgraph API["services/api (Go 1.25 · ~13 MB RAM)"]
         HTTP["REST API v1<br/>JWT · RBAC · CIDR Cache · /health"]
         HF["Hot-Folder Watcher"]
-        CONV["Conversor ultrarrápido<br/>pdfimages · mutool · libvips"]
-        EXP["Exportador CSV Streaming<br/>& Reporte Excel (.xlsx)"]
+        CONV["Conversor y metadatos<br/>pdfimages · mutool · libvips · exiftool"]
+        EXP["Exportador CSV (Resultados/Metadatos)<br/>& Reporte Excel (.xlsx)"]
     end
 
     TMP[("/shared-data<br/>tmpfs 2 GB en RAM")]
@@ -167,7 +167,11 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:5000/api/v1/task/prueba_
 curl -H "Authorization: Bearer $TOKEN" \
   "http://localhost:5000/api/v1/export/prueba_01?formato=no_tecnico" -o resultado.csv
 
-# 5. Descargar reporte Excel (.xlsx) de archivos procesados (admin o encargado)
+# 5. Descargar CSV de metadatos de los archivos del lote
+curl -H "Authorization: Bearer $TOKEN" \
+  "http://localhost:5000/api/v1/export/prueba_01/metadata" -o prueba_01_metadatos.csv
+
+# 6. Descargar reporte Excel (.xlsx) de archivos procesados (admin o encargado)
 curl -H "Authorization: Bearer $TOKEN" \
   "http://localhost:5000/api/v1/report/excel" -o reporte_archivos.xlsx
 ```
@@ -212,7 +216,7 @@ En un despliegue SQL Server existente, actualiza primero todas las instancias de
 
 La migración rellena `result_prediction` y `result_duplicate` con el historial y sincroniza las nuevas escrituras. Las exportaciones consultan las tablas de detalle y conservan `result_item.data` para respetar campos adicionales y formatos históricos.
 
-La API aplica las migraciones pendientes en cada arranque. En una base vacía crea todas las tablas y registra cada versión. La bitácora se incorpora en la versión `004` de SQL Server y en la `003` de PostgreSQL. Para comprobar el registro, ejecuta esta consulta en la base de la aplicación:
+La API aplica las migraciones pendientes en cada arranque. En una base vacía crea todas las tablas y registra cada versión. La bitácora se incorpora en la versión `004` de SQL Server y en la `003` de PostgreSQL; los metadatos de archivos en `result_file` se incorporan en la versión `005` de SQL Server y en la `004` de PostgreSQL. Para comprobar el registro, ejecuta esta consulta en la base de la aplicación:
 
 ```sql
 SELECT version, applied_at

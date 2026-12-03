@@ -40,6 +40,7 @@ type StagedInput struct {
 }
 
 type IngestedFile struct {
+	Metadata  converter.FileMetadata
 	Filename  string
 	FilePath  string
 	Pages     int
@@ -216,13 +217,15 @@ func ingestSingle(
 			}
 
 			c, p, err := convertAndStreamOne(ctx, cfg, pub, in.Index, fmt.Sprintf("%d_%d", in.Index, innerIdx), extractedPath, innerName, innerExt, taskID, taskSharedDir, models, isDuplicate)
-			_ = os.Remove(extractedPath)
 			if err != nil {
 				return vc, pages, recs, err
 			}
+			metadata := converter.InspectFileMetadata(ctx, extractedPath)
+			_ = os.Remove(extractedPath)
 			vc += c
 			pages += p
 			recs = append(recs, IngestedFile{
+				Metadata:  metadata,
 				Filename:  innerName,
 				FilePath:  basePath + "/" + zf.Name,
 				Pages:     p,
@@ -240,6 +243,7 @@ func ingestSingle(
 		return 0, pages, nil, err
 	}
 	return vc, pages, []IngestedFile{{
+		Metadata:  converter.InspectFileMetadata(ctx, in.Path),
 		Filename:  lower,
 		FilePath:  basePath,
 		Pages:     pages,

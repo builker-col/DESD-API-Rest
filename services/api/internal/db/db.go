@@ -91,15 +91,20 @@ type AllowedIP struct {
 }
 
 type ResultFile struct {
-	ID        int       `json:"id"`
-	ResultID  int       `json:"result_id"`
-	TaskID    string    `json:"task_id"`
-	Filename  string    `json:"filename"`
-	FilePath  string    `json:"file_path"`
-	Source    string    `json:"source"`
-	Pages     int       `json:"pages"`
-	SizeBytes int64     `json:"size_bytes"`
-	CreatedAt time.Time `json:"created_at"`
+	ID          int       `json:"id"`
+	ResultID    int       `json:"result_id"`
+	TaskID      string    `json:"task_id"`
+	Filename    string    `json:"filename"`
+	FilePath    string    `json:"file_path"`
+	Source      string    `json:"source"`
+	Pages       int       `json:"pages"`
+	SizeBytes   int64     `json:"size_bytes"`
+	CreatedAt   time.Time `json:"created_at"`
+	FileFormat  *string   `json:"file_format,omitempty"`
+	DPIX        *float64  `json:"dpi_x,omitempty"`
+	DPIY        *float64  `json:"dpi_y,omitempty"`
+	HasOCR      *bool     `json:"has_ocr,omitempty"`
+	Compression *string   `json:"compression,omitempty"`
 }
 
 type FileReportRow struct {
@@ -862,9 +867,11 @@ func (s *Store) InsertResultFiles(ctx context.Context, resultID int, taskID stri
 			src = "api"
 		}
 		_, err := tx.Exec(ctx, `
-			INSERT INTO result_file (result_id, task_id, filename, file_path, source, pages, size_bytes, created_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		`, resultID, taskID, f.Filename, f.FilePath, src, f.Pages, f.SizeBytes, now)
+			INSERT INTO result_file (result_id, task_id, filename, file_path, source, pages, size_bytes, created_at,
+			                         file_format, dpi_x, dpi_y, has_ocr, compression)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		`, resultID, taskID, f.Filename, f.FilePath, src, f.Pages, f.SizeBytes, now,
+			f.FileFormat, f.DPIX, f.DPIY, f.HasOCR, f.Compression)
 		if err != nil {
 			return err
 		}

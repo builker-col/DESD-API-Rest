@@ -371,14 +371,21 @@ func ingestBatch(ctx context.Context, cfg config.Config, store Store, pub *queue
 		dbFiles := make([]db.ResultFile, 0, len(ingestedFiles))
 		for _, f := range ingestedFiles {
 			dbFiles = append(dbFiles, db.ResultFile{
-				Filename:  f.Filename,
-				FilePath:  f.FilePath,
-				Source:    "hotfolder",
-				Pages:     f.Pages,
-				SizeBytes: f.SizeBytes,
+				Filename:    f.Filename,
+				FilePath:    f.FilePath,
+				Source:      "hotfolder",
+				Pages:       f.Pages,
+				SizeBytes:   f.SizeBytes,
+				FileFormat:  f.Metadata.Format,
+				DPIX:        f.Metadata.DPIX,
+				DPIY:        f.Metadata.DPIY,
+				HasOCR:      f.Metadata.HasOCR,
+				Compression: f.Metadata.Compression,
 			})
 		}
-		_ = store.InsertResultFiles(ctx, resultID, taskID, dbFiles)
+		if err := store.InsertResultFiles(ctx, resultID, taskID, dbFiles); err != nil {
+			fmt.Printf("[ingest] Error guardando archivos de %s: %v\n", taskID, err)
+		}
 	}
 
 	if isDuplicate {

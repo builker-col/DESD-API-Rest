@@ -59,6 +59,7 @@ Todos los errores responden JSON consistente: `{ "message": "<descripción>" }`.
 | `GET` | `/api/v1/task` | JWT | Lista tareas visibles según rol (`user`: propias, `encargado`: propias + asignados, `admin`: todas) |
 | `GET` / `DELETE` | `/api/v1/task/{task_id}` | JWT | Consulta detalle (según rol) o elimina una tarea (propietario o `admin`) |
 | `GET` | `/api/v1/export/{task_id}` | JWT | Exporta resultados en streaming CSV (según permisos del rol) |
+| `GET` | `/api/v1/export/{task_id}/metadata` | JWT | Descarga el CSV de metadatos de los archivos del lote |
 | `GET` | `/api/v1/report/excel` | JWT (`admin` / `encargado`) | Descarga reporte Excel (`.xlsx`) de archivos procesados y resumen por usuario |
 | `GET` | `/api/v1/report/statistics` | JWT (`admin` / `encargado`) | Consulta totales diarios de procesamiento por usuario |
 | `GET` | `/api/v1/admin/activity` | JWT (`admin`) | Consulta la bitácora de acciones con paginación |
@@ -180,6 +181,7 @@ curl -fsS -G -H "Authorization: Bearer $TOKEN" \
 | `audit_upload` | Solicitud de auditoría con modelos | ID de tarea |
 | `duplicate_upload` | Solicitud de detección de duplicados | ID de tarea |
 | `csv_requested` | Solicitud de exportación CSV | ID de tarea |
+| `metadata_csv_requested` | Solicitud de exportación CSV de metadatos | ID de tarea |
 | `excel_requested` | Solicitud del reporte Excel | Omitido |
 | `task_deleted` | Solicitud de eliminación de una tarea desde la ruta de usuario o de administración | ID de tarea |
 | `user_updated` / `user_role_changed` | Actualización por un administrador o cambio efectivo de rol | ID del usuario actualizado |
@@ -320,6 +322,27 @@ Lee los resultados fila por fila desde la base configurada y escribe la respuest
 ```bash
 curl -H "Authorization: Bearer $TOKEN" \
   "http://localhost:5000/api/v1/export/lote_2026_01?formato=no_tecnico" -o reporte.csv
+```
+
+---
+
+### CSV de metadatos por lote
+
+#### `GET /api/v1/export/{task_id}/metadata`
+
+Descarga `{task_id}_metadatos.csv` en UTF-8 con una fila por archivo registrado en `result_file`, ordenada por ID de registro. El propietario, un encargado con acceso al propietario y los administradores pueden descargarlo.
+
+```csv
+task_id,nombre_archivo,formato,dpi_x,dpi_y,tiene_ocr,compresion
+lote_01,expediente.pdf,pdf,300,300,si,jpeg
+lote_01,foto.png,png,,,no,deflate
+```
+
+Los campos desconocidos quedan vacíos. `tiene_ocr` admite `si`, `no` o una celda vacía. Un lote accesible sin archivos registrados devuelve un CSV que contiene solo el encabezado. Para abrir el CSV como hoja de cálculo, los identificadores y nombres con prefijos de fórmula se exportan con un apóstrofo al inicio.
+
+```bash
+curl -fsS -H "Authorization: Bearer $TOKEN" \
+  "http://localhost:5000/api/v1/export/lote_01/metadata" -o lote_01_metadatos.csv
 ```
 
 ---

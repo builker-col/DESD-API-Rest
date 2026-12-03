@@ -8,6 +8,7 @@ graph LR
     E["GET /api/v1/task (RBAC)"]
     F["GET/DELETE /api/v1/task/:task_id (RBAC)"]
     G["GET /api/v1/export/:task_id (RBAC CSV)"]
+    GM["GET /api/v1/export/:task_id/metadata (RBAC CSV)"]
     R["GET /api/v1/report/excel (Admin/Encargado .xlsx)"]
     S["GET /api/v1/report/statistics (Admin/Encargado)"]
     L["GET /api/v1/admin/activity (Admin)"]
@@ -29,6 +30,7 @@ graph LR
   D --> Q2
   HF --> Q2
   G -->|"lectura de resultados"| DB
+  GM -->|"metadatos de result_file"| DB
   R -->|"consulta de archivos y alertas"| DB
   S -->|"totales diarios por usuario"| DB
   L -->|"consulta activity_event"| DB

@@ -63,6 +63,11 @@ erDiagram
     varchar source "api|hotfolder"
     int pages
     bigint size_bytes
+    varchar file_format "pdf|tiff|jpeg|png"
+    float dpi_x "resolución horizontal"
+    float dpi_y "resolución vertical"
+    boolean has_ocr "texto invisible en PDF"
+    varchar compression "jpeg|deflate|lzw|mixed|..."
     timestamp created_at
   }
 
