@@ -419,30 +419,6 @@ func finalizeJob(ctx context.Context, cfg config.Config, store Store, job *activ
 	resultsRoot := filepath.Join(cfg.HotfolderRoot, "results")
 	failedRoot := filepath.Join(cfg.HotfolderRoot, "failed")
 
-	var exported []string
-	if finalStatus == "COMPLETED" && job.ExportMode != "none" {
-		formats := []string{job.ExportMode}
-		if job.IsDuplicate {
-			formats = []string{"normal"}
-		} else if job.ExportMode == "both" {
-			formats = []string{"normal", "no_tecnico"}
-		}
-
-		for _, fmtName := range formats {
-			suffix := ""
-			if fmtName != "normal" {
-				suffix = "_" + fmtName
-			}
-			destCSV := filepath.Join(resultsRoot, fmt.Sprintf("%s%s.csv", job.TaskID, suffix))
-			ok, err := export.ToFile(ctx, store, job.TaskID, fmtName, destCSV)
-			if err != nil {
-				fmt.Printf("[hotfolder] Error exportando CSV %s de '%s': %v\n", fmtName, job.TaskID, err)
-			} else if ok {
-				exported = append(exported, destCSV)
-			}
-		}
-	}
-
 	if fi, err := os.Stat(job.ProcessingDir); err == nil && fi.IsDir() {
 		if finalStatus != "COMPLETED" {
 			failDest := filepath.Join(failedRoot, job.TaskID)
@@ -466,6 +442,30 @@ func finalizeJob(ctx context.Context, cfg config.Config, store Store, job *activ
 			}
 			_ = os.RemoveAll(job.ProcessingDir)
 			_ = store.UpdateResultFilesDir(ctx, job.TaskID, destDir)
+		}
+	}
+
+	var exported []string
+	if finalStatus == "COMPLETED" && job.ExportMode != "none" {
+		formats := []string{job.ExportMode}
+		if job.IsDuplicate {
+			formats = []string{"normal"}
+		} else if job.ExportMode == "both" {
+			formats = []string{"normal", "no_tecnico"}
+		}
+
+		for _, fmtName := range formats {
+			suffix := ""
+			if fmtName != "normal" {
+				suffix = "_" + fmtName
+			}
+			destCSV := filepath.Join(resultsRoot, fmt.Sprintf("%s%s.csv", job.TaskID, suffix))
+			ok, err := export.ToFile(ctx, store, job.TaskID, fmtName, destCSV)
+			if err != nil {
+				fmt.Printf("[hotfolder] Error exportando CSV %s de '%s': %v\n", fmtName, job.TaskID, err)
+			} else if ok {
+				exported = append(exported, destCSV)
+			}
 		}
 	}
 

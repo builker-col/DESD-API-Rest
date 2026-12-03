@@ -183,6 +183,17 @@ API_BASE_URL=http://localhost:${API_PORT:-5000} python3 test/test_rbac.py
 
 La API también incluye pruebas de persistencia para verificar la bitácora y las estadísticas en ambos motores. [Configurar las pruebas de integración](services/api/README.md#pruebas-de-integración)
 
+### Carpetas locales para Docker Compose
+
+Compose monta `./hotfolder` y `./models` por defecto. Si Docker Desktop no puede acceder a esas carpetas en un disco externo, cópialas a un directorio local accesible desde Docker y configura ambas rutas en `.env` antes de volver a levantar el stack.
+
+```dotenv
+DESD_HOTFOLDER_HOST_PATH=/Users/usuario/.local/share/desd-api-rest/hotfolder
+DESD_MODELS_HOST_PATH=/Users/usuario/.local/share/desd-api-rest/models
+```
+
+Los nuevos lotes de Hot-Folder entran por `inbox` de la ruta configurada y los CSV se generan en su subcarpeta `results`. [Configuración de archivos compartidos de Docker Desktop](https://docs.docker.com/desktop/settings-and-maintenance/settings/#file-sharing)
+
 ### Usar SQL Server con Docker Compose
 
 #### SQL Server externo

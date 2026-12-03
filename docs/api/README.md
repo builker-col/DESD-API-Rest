@@ -308,8 +308,8 @@ Lee los resultados fila por fila desde la base configurada y escribe la respuest
 
 #### Comportamiento de formatos
 - **`normal`:**
-  - Para inferencia (`worker`): columnas `task_id,nombre_archivo,pagina,confianza,nombre_clase,modelo,tiempo_inferencia`.
-  - Para duplicados (`dude`): columnas `task_id,filename,pagina1,pagina2,similitud` (y `message` si algún documento no tuvo duplicados).
+  - Para inferencia (`worker`): columnas `task_id,nombre_archivo,pagina,confianza,nombre_clase,modelo,tiempo_inferencia`, seguidas de los campos adicionales y `file_path`.
+  - Para duplicados (`dude`): columnas `task_id,filename,pagina1,pagina2,similitud` (y `message` si algún documento no tuvo duplicados), con `file_path` al final.
 - **`no_tecnico`:**
   - Filtra únicamente hallazgos problemáticos con `nombre_clase` en: `inclinado`, `rotado`, `con corte de informacion`, `no legible`.
   - Requiere `confianza >= 80%` (acepta formato `"97.33%"` o numérico).
@@ -317,7 +317,9 @@ Lee los resultados fila por fila desde la base configurada y escribe la respuest
     - `>= 95%` → `muy probable`
     - `90% – 94.99%` → `probable`
     - `80% – 89.99%` → `quizás con error`
-  - Columnas fijas en orden: `task_id,nombre_archivo,pagina,nombre_clase,confianza`.
+  - Columnas fijas en orden: `task_id,nombre_archivo,pagina,nombre_clase,confianza,file_path`.
+
+`file_path` contiene la ruta registrada para el archivo. La celda queda vacía cuando no se conoce la ruta o hay varias rutas registradas con el mismo nombre en el lote.
 
 ```bash
 curl -H "Authorization: Bearer $TOKEN" \
@@ -333,9 +335,9 @@ curl -H "Authorization: Bearer $TOKEN" \
 Descarga `{task_id}_metadatos.csv` en UTF-8 con una fila por archivo registrado en `result_file`, ordenada por ID de registro. El propietario, un encargado con acceso al propietario y los administradores pueden descargarlo.
 
 ```csv
-task_id,nombre_archivo,formato,dpi_x,dpi_y,tiene_ocr,compresion
-lote_01,expediente.pdf,pdf,300,300,si,jpeg
-lote_01,foto.png,png,,,no,deflate
+task_id,nombre_archivo,formato,dpi_x,dpi_y,tiene_ocr,compresion,file_path
+lote_01,expediente.pdf,pdf,300,300,si,jpeg,/documentos/expediente.pdf
+lote_01,foto.png,png,,,no,deflate,/documentos/foto.png
 ```
 
 Los campos desconocidos quedan vacíos. `tiene_ocr` admite `si`, `no` o una celda vacía. Un lote accesible sin archivos registrados devuelve un CSV que contiene solo el encabezado. Para abrir el CSV como hoja de cálculo, los identificadores y nombres con prefijos de fórmula se exportan con un apóstrofo al inicio.

@@ -10,10 +10,20 @@ import (
 const sqlServerResultExport = `
 		SELECT %s item.data, prediction.nombre_archivo, prediction.pagina, prediction.modelo,
 		       prediction.nombre_clase, prediction.confianza_pct, prediction.tiempo_inferencia,
-		       duplicate.filename, duplicate.pagina1, duplicate.pagina2, duplicate.similitud, duplicate.message
+		       duplicate.filename, duplicate.pagina1, duplicate.pagina2, duplicate.similitud, duplicate.message,
+		       files.file_path
 		FROM dbo.result_item item
 		LEFT JOIN dbo.result_prediction prediction ON prediction.result_item_id = item.id
 		LEFT JOIN dbo.result_duplicate duplicate ON duplicate.result_item_id = item.id
+		LEFT JOIN (
+			SELECT LOWER(filename) COLLATE Latin1_General_100_BIN2 AS filename,
+			       CASE WHEN MIN(file_path COLLATE Latin1_General_100_BIN2) = MAX(file_path COLLATE Latin1_General_100_BIN2)
+			            THEN MIN(file_path COLLATE Latin1_General_100_BIN2) END AS file_path
+			FROM dbo.result_file WHERE task_id = @p1
+			GROUP BY LOWER(filename) COLLATE Latin1_General_100_BIN2
+		) files ON files.filename = LOWER(COALESCE(prediction.nombre_archivo, duplicate.filename,
+		                                           JSON_VALUE(item.data, '$.nombre_archivo'),
+		                                           JSON_VALUE(item.data, '$.filename'))) COLLATE Latin1_General_100_BIN2
 		WHERE item.task_id = @p1
 		ORDER BY item.id
 	`

@@ -15,13 +15,13 @@ type resultExportRow interface {
 func scanResultExport(row resultExportRow) ([]byte, error) {
 	var raw []byte
 	var filename, model, class, page, confidence, inferenceTime sql.NullString
-	var duplicateFile, firstPage, secondPage, similarity, message sql.NullString
+	var duplicateFile, firstPage, secondPage, similarity, message, filePath sql.NullString
 
 	if err := row.Scan(&raw, &filename, &page, &model, &class, &confidence, &inferenceTime,
-		&duplicateFile, &firstPage, &secondPage, &similarity, &message); err != nil {
+		&duplicateFile, &firstPage, &secondPage, &similarity, &message, &filePath); err != nil {
 		return nil, err
 	}
-	if !filename.Valid && !duplicateFile.Valid {
+	if !filename.Valid && !duplicateFile.Valid && !filePath.Valid {
 		return raw, nil
 	}
 
@@ -30,6 +30,9 @@ func scanResultExport(row resultExportRow) ([]byte, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
 		return raw, nil
+	}
+	if filePath.String != "" {
+		fields["file_path"], _ = json.Marshal(filePath.String)
 	}
 	for _, field := range []struct {
 		key   string

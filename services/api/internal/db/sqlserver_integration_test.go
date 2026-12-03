@@ -95,9 +95,15 @@ func TestSQLServerPersistence(t *testing.T) {
 	check(err)
 	var expected, actual map[string]any
 	check(json.Unmarshal([]byte(items[0]), &expected))
+	expected["file_path"] = "/documentos/Álbum.pdf"
 	check(json.Unmarshal(first, &actual))
 	if !reflect.DeepEqual(actual, expected) {
 		t.Fatalf("first result = %v, want %v", actual, expected)
+	}
+	files, err := reopened.ListResultFileMetadata(ctx, resultID)
+	check(err)
+	if len(files) != 1 || files[0].FilePath != "/documentos/Álbum.pdf" {
+		t.Fatalf("unexpected file metadata: %+v", files)
 	}
 	keys, err := reopened.ResultItemKeys(ctx, taskID)
 	check(err)

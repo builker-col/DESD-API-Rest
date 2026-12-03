@@ -34,6 +34,7 @@ var nonTechnicalOrder = []string{
 	"pagina",
 	"nombre_clase",
 	"confianza",
+	"file_path",
 }
 
 var preferredWorkerOrder = []string{
@@ -141,8 +142,8 @@ func ResolveFieldnames(ctx context.Context, store ResultStore, taskID, formato s
 	}
 
 	if _, isWorker := firstDoc["nombre_archivo"]; isWorker {
-		fields := make([]string, 0, len(firstDoc))
-		seen := make(map[string]bool, len(firstDoc))
+		fields := make([]string, 0, len(firstDoc)+1)
+		seen := map[string]bool{"file_path": true}
 		for _, k := range preferredWorkerOrder {
 			if _, ok := firstDoc[k]; ok {
 				fields = append(fields, k)
@@ -156,7 +157,8 @@ func ResolveFieldnames(ctx context.Context, store ResultStore, taskID, formato s
 			}
 		}
 		sort.Strings(extras)
-		return append(fields, extras...), true, nil
+		fields = append(fields, extras...)
+		return append(fields, "file_path"), true, nil
 	}
 
 	keys, err := store.ResultItemKeys(ctx, taskID)
@@ -169,8 +171,8 @@ func ResolveFieldnames(ctx context.Context, store ResultStore, taskID, formato s
 	}
 
 	preferredDup := []string{"task_id", "filename", "pagina1", "pagina2", "similitud", "message"}
-	fields := make([]string, 0, len(keySet))
-	seen := make(map[string]bool)
+	fields := make([]string, 0, len(keySet)+1)
+	seen := map[string]bool{"file_path": true}
 	for _, k := range preferredDup {
 		if keySet[k] {
 			fields = append(fields, k)
@@ -184,7 +186,8 @@ func ResolveFieldnames(ctx context.Context, store ResultStore, taskID, formato s
 		}
 	}
 	sort.Strings(extras)
-	return append(fields, extras...), true, nil
+	fields = append(fields, extras...)
+	return append(fields, "file_path"), true, nil
 }
 
 func StreamCSV(ctx context.Context, store ResultStore, w io.Writer, taskID, formato string, fieldnames []string) error {
@@ -211,15 +214,13 @@ func StreamCSV(ctx context.Context, store ResultStore, w io.Writer, taskID, form
 			if conf < 80.0 {
 				return nil
 			}
-			record[0] = formatCSVCell(doc["task_id"])
-			record[1] = formatCSVCell(doc["nombre_archivo"])
-			record[2] = formatCSVCell(doc["pagina"])
-			record[3] = cls
-			record[4] = confidenceToLabel(conf)
-			return cw.Write(record)
+			doc["confianza"] = confidenceToLabel(conf)
 		}
 		for i, k := range fieldnames {
 			record[i] = formatCSVCell(doc[k])
+			if k == "file_path" {
+				record[i] = spreadsheetText(record[i])
+			}
 		}
 		return cw.Write(record)
 	})

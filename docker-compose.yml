@@ -46,7 +46,11 @@ services:
       HOTFOLDER_DEFAULT_USER: ${HOTFOLDER_DEFAULT_USER:-admin}
     volumes:
       - shared-data:/shared-data
-      - ./hotfolder:/hotfolder
+      - type: bind
+        source: ${DESD_HOTFOLDER_HOST_PATH:-./hotfolder}
+        target: /hotfolder
+        bind:
+          create_host_path: false
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -77,7 +81,12 @@ services:
       WORKER_DB_BATCH_SIZE: ${WORKER_DB_BATCH_SIZE:-8}
       WORKER_DB_FLUSH_WINDOW_MS: ${WORKER_DB_FLUSH_WINDOW_MS:-15}
     volumes:
-      - ./models:/models:ro
+      - type: bind
+        source: ${DESD_MODELS_HOST_PATH:-./models}
+        target: /models
+        read_only: true
+        bind:
+          create_host_path: false
       - shared-data:/shared-data
     depends_on:
       rabbitmq:
