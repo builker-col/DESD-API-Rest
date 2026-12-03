@@ -962,6 +962,7 @@ func (s *Store) ListFileReportRows(
 			       COUNT(*) FILTER (
 			           WHERE (CASE WHEN item.class IN ('inclinado', 'rotado', 'con corte de informacion', 'no legible')
 			                       THEN item.confidence >= 80.0 ELSE false END)
+			              OR item.class IN ('en blanco', 'dudosa')
 			              OR duplicate.similitud IS NOT NULL OR ri.data ? 'similitud'
 			       )::int AS alerts_count,
 			       COUNT(DISTINCT item.page)::int AS distinct_pages

@@ -11,7 +11,7 @@ Docker Compose coordina **cuatro contenedores de aplicación y mensajería**. Lo
 | Servicio | Tecnología | Rol | Estado / Escalado |
 |---|---|---|---|
 | `api` | **Go 1.25** (`net/http`, `pgx/v5`, `go-mssqldb`, `amqp091-go`, `excelize/v2`) | API REST v1, Auth JWT + RBAC (`admin`, `encargado`, `user`), CIDR allowlist, Hot-Folder local, conversión de documentos, extracción de metadatos de archivo (`ExifTool`, Poppler, MuPDF), exportación CSV de resultados y metadatos, reporte Excel (`.xlsx`), estadísticas y bitácora | Stateless HTTP + watcher singleton (`HOTFOLDER_ENABLED`) |
-| `worker` | **Python 3.12** (`onnxruntime`, `openvino`, `opencv`, `SQLAlchemy`) | Inferencia paralela de los 4 modelos (`cude`, `rode`, `legibility`, `tilde`) con prefetch de 3 etapas | Escalable horizontalmente (`--scale worker=N`) |
+| `worker` | **Python 3.12** (`onnxruntime`, `openvino`, `xgboost`, `opencv`, `SQLAlchemy`) | Inferencia paralela de los 5 modelos (`cude`, `rode`, `legibility`, `tilde`, `blanco`) con prefetch de 3 etapas | Escalable horizontalmente (`--scale worker=N`) |
 | `duplicate` | **Python 3.12** (`imagehash`, `scikit-image`, `opencv`, `SQLAlchemy`) | Detección de páginas duplicadas (pHash paralelo + SSIM `512px`) | Escalable horizontalmente (`--scale duplicate=N`) |
 | Base de datos | **PostgreSQL 16 o SQL Server 2022** | Persiste usuarios, IPs, tareas, estados, resultados y eventos de actividad | PostgreSQL externo mediante `POSTGRES_URI`. SQL Server externo mediante `SQLSERVER_URI` y `SQLSERVER_ODBC_URI`, con variante local de desarrollo |
 | `rabbitmq` | **RabbitMQ 3 Management** | Bus de mensajería duradero con Dead-Letter Exchange (`desd.dlx`) | Colas `queue_worker`, `queue_dude` + `*_dlq` |
@@ -44,7 +44,7 @@ sequenceDiagram
     Note over API,W: El worker infiere páginas iniciales mientras continúan convirtiéndose más páginas
     RMQ->>W: Entrega mensaje (prefetch=8)
     W->>TMP: Etapa 1 (Prefetch): cv2.imread + blobFromImage (960/640)
-    W->>W: Etapa 2 (Inferencia): 4 modelos en paralelo con tensores compartidos
+    W->>W: Etapa 2 (Inferencia): 5 modelos en paralelo (YOLO + cascada blanco)
     W->>DB: Inserta en result_item y actualiza el progreso en una transacción
     Note right of DB: El trigger también guarda el detalle en result_prediction
     W->>TMP: Elimina JPEG y directorio vacío (os.rmdir)
@@ -66,7 +66,7 @@ La conversión elige automáticamente el camino más rápido por tipo de documen
 5. **Inspección de metadatos originales (`metadata.go`, `pdf_metadata.go`):** durante la ingesta (API y Hot-Folder, incluyendo archivos internos de ZIP), la API inspecciona formato, resolución (`dpi_x`, `dpi_y`), presencia de capa OCR invisible en PDF (`has_ocr`) y códec de compresión (`compression`) mediante `exiftool` (JPG/PNG/TIFF) y `pdfimages`/`mutool` (PDF), y persiste los valores en `result_file`.
 
 ### 3.2 Worker multi-modelo con pipeline solapado de 3 etapas (`services/worker`)
-- **Decodificación y tensores compartidos:** una página se lee y decodifica del `tmpfs` **una sola vez**. Los modelos `cude`, `rode` y `legibility` comparten exactamente el mismo tensor `1×3×960×960` generado con `cv2.dnn.blobFromImage` (C++/SIMD, sin copias `float64`), y `tilde` recibe `1×3×640×640`.
+- **Decodificación y tensores compartidos:** una página se lee y decodifica del `tmpfs` **una sola vez**. Los modelos `cude`, `rode` y `legibility` comparten exactamente el mismo tensor `1×3×960×960` generado con `cv2.dnn.blobFromImage` (C++/SIMD, sin copias `float64`), `tilde` recibe `1×3×640×640` y `blanco` recibe la página en escala de grises (`lado mayor 1400 px`) para su cascada **XGBoost (38 características) → MobileNetV3-Large ONNX (`512×512`)**.
 - **Etapa 1 (Prefetch threads):** decodifica y preprocesa la página `N+1` mientras la etapa 2 infiere la página `N`.
 - **Etapa 2 (Inferencia paralela):** ejecuta todos los modelos solicitados en paralelo (ONNX Runtime / OpenVINO liberan el GIL). En CPUs Intel usa OpenVINO IR; en ARM64/otros usa ONNX Runtime (`ORT_ENABLE_ALL`, soporte opset 22).
 - **Etapa 3 (Escritura en microlotes).** Agrupa hasta `WORKER_DB_BATCH_SIZE` páginas en una transacción con una inserción por lote y una actualización atómica por tarea. Elimina las imágenes de `tmpfs` y confirma los mensajes a RabbitMQ después de persistir los resultados.
@@ -175,7 +175,7 @@ erDiagram
       int result_item_id PK,FK
       text nombre_archivo
       int pagina
-      text modelo
+      text modelo "cude|rode|legibility|tilde|blanco"
       text nombre_clase
       numeric confianza_pct
       numeric tiempo_inferencia

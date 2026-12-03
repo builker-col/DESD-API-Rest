@@ -14,6 +14,7 @@ Diseñada con una arquitectura políglota orientada a eventos (**Go 1.25 + Pytho
 | **`rode`** (`rode_v3`) | Detección de páginas rotadas | `960×960` | `rotado` / `no rotado` |
 | **`legibility`** (`legibility_v2`) | Evaluación de legibilidad | `960×960` | `legible` / `no legible` |
 | **`tilde`** (`tilde_v2`) | Detección de inclinación | `640×640` | `inclinado` / `no inclinado` |
+| **`blanco`** (`v2` cascada) | Detección de páginas en blanco / sin contenido | `1400 px` (XGBoost) + `512×512` (MobileNetV3) | `con contenido` / `dudosa` / `en blanco` |
 | **`dude`** (`duplicate`) | Detección de páginas duplicadas | pHash + SSIM (`512px`) | Pares `(pagina1, pagina2, similitud)` |
 
 ### Modos de ingesta y control de acceso
@@ -53,7 +54,7 @@ flowchart LR
     DB[("PostgreSQL o SQL Server<br/>user · encargado_users<br/>result · result_file · result_item<br/>result_prediction · result_duplicate · activity_event")]
 
     subgraph Workers["Microservicios de Procesamiento (Python 3.12)"]
-        W["services/worker<br/>4 modelos unificados<br/>Prefetch · ONNX / OpenVINO"]
+        W["services/worker<br/>5 modelos unificados<br/>Prefetch · ONNX / OpenVINO / XGBoost"]
         D["services/duplicate<br/>pHash paralelo · SSIM 512px"]
     end
 
@@ -153,10 +154,10 @@ TOKEN=$(curl -s -X POST http://localhost:5000/api/v1/auth \
   -H "Content-Type: application/json" \
   -d '{"username":"admin","password":"admin"}' | jq -r '.access_token')
 
-# 2. Enviar un PDF a los 4 modelos
+# 2. Enviar un PDF a los 5 modelos
 curl -X POST http://localhost:5000/api/v1/worker \
   -H "Authorization: Bearer $TOKEN" \
-  -F "models=cude,rode,legibility,tilde" \
+  -F "models=cude,rode,legibility,tilde,blanco" \
   -F "task_id=prueba_01" \
   -F "files=@documento.pdf"
 

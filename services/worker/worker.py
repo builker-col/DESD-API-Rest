@@ -41,10 +41,12 @@ db_queue: queue.Queue = queue.Queue(maxsize=32)
 
 def postprocess(model_name: str, results):
     """Postprocesa la salida de un modelo específico."""
+    if isinstance(results, dict):
+        return float(results['confidence']), results['class_name']
     output = results[0][0]
     raw_class = Config.MODELS[model_name]['names'][int(output.argmax())]
     class_name = CLASS_TRANSLATION.get(raw_class, raw_class)
-    return output, class_name
+    return float(output.max()), class_name
 
 
 def _cleanup_file(file_path: str) -> None:
@@ -101,12 +103,12 @@ def _inference_loop() -> None:
             inferences = inference_service.infer_prepared(valid_models, blobs_by_size)
             items = []
             for model_name, raw_results, inference_time in inferences:
-                output_data, class_name = postprocess(model_name, raw_results)
+                confidence, class_name = postprocess(model_name, raw_results)
                 items.append({
                     'task_id': task['task_id'],
                     'nombre_archivo': task['filename'],
                     'pagina': task['page'],
-                    'confianza': f"{float(output_data.max()) * 100:.2f}%",
+                    'confianza': f"{confidence * 100:.2f}%",
                     'nombre_clase': class_name,
                     'modelo': model_name,
                     'tiempo_inferencia': inference_time,

@@ -9,6 +9,7 @@ import onnxruntime as ort
 from openvino import Core
 
 from config import Config
+from services.blank_detector import BlankCascadeRunner
 from utils.preprocess_image import preprocess_array
 
 
@@ -76,37 +77,58 @@ class InferenceService:
         ie = Core() if self.is_intel_cpu else None
         num_threads = _default_threads_per_model(len(Config.MODELS))
 
-        self.runners: Dict[str, _SingleModelRunner] = {}
+        self.runners: Dict[str, _SingleModelRunner | BlankCascadeRunner] = {}
         for name, spec in Config.MODELS.items():
-            self.runners[name] = _SingleModelRunner(
-                name=name,
-                spec=spec,
-                is_intel_cpu=self.is_intel_cpu,
-                ie=ie,
-                num_threads=num_threads,
-            )
-            print(f"[InferenceService] Loaded model '{name}' (imgsz={spec['imgsz']}, threads={num_threads})", flush=True)
+            if spec.get('type') == 'blank_cascade':
+                self.runners[name] = BlankCascadeRunner(
+                    name=name,
+                    spec=spec,
+                    num_threads=num_threads,
+                )
+                print(
+                    f"[InferenceService] Loaded model '{name}' (engine={spec.get('engine', 'cascada')}, threads={num_threads})",
+                    flush=True,
+                )
+            else:
+                self.runners[name] = _SingleModelRunner(
+                    name=name,
+                    spec=spec,
+                    is_intel_cpu=self.is_intel_cpu,
+                    ie=ie,
+                    num_threads=num_threads,
+                )
+                print(f"[InferenceService] Loaded model '{name}' (imgsz={spec['imgsz']}, threads={num_threads})", flush=True)
 
         self.executor = ThreadPoolExecutor(max_workers=max(1, len(self.runners)))
+
+    def _input_key(self, name: str):
+        runner = self.runners[name]
+        if isinstance(runner, BlankCascadeRunner):
+            return name
+        return runner.imgsz
 
     def prepare_blobs(
         self,
         img: np.ndarray,
         model_names: List[str],
-    ) -> Tuple[List[str], Dict[Tuple[int, int], np.ndarray]]:
-        """Preprocesa cada resolución única UNA sola vez (ideal para hilo de prefetch)."""
+    ) -> Tuple[List[str], Dict[any, np.ndarray]]:
+        """Preprocesa cada resolución/formato único UNA sola vez (ideal para hilo de prefetch)."""
         valid_names = [m for m in model_names if m in self.runners]
-        blobs_by_size: Dict[Tuple[int, int], np.ndarray] = {}
+        blobs_by_key: Dict[any, np.ndarray] = {}
         for name in valid_names:
-            size = self.runners[name].imgsz
-            if size not in blobs_by_size:
-                blobs_by_size[size] = preprocess_array(img, *size)
-        return valid_names, blobs_by_size
+            runner = self.runners[name]
+            key = self._input_key(name)
+            if key not in blobs_by_key:
+                if isinstance(runner, BlankCascadeRunner):
+                    blobs_by_key[key] = runner.prepare(img)
+                else:
+                    blobs_by_key[key] = preprocess_array(img, *runner.imgsz)
+        return valid_names, blobs_by_key
 
     def infer_prepared(
         self,
         valid_names: List[str],
-        blobs_by_size: Dict[Tuple[int, int], np.ndarray],
+        blobs_by_size: Dict[any, np.ndarray],
     ) -> List[Tuple[str, any, float]]:
         """Ejecuta los modelos solicitados en paralelo sobre los tensores ya preparados."""
         if not valid_names:
@@ -115,11 +137,11 @@ class InferenceService:
         if len(valid_names) == 1:
             name = valid_names[0]
             runner = self.runners[name]
-            res, elapsed = runner.infer(blobs_by_size[runner.imgsz])
+            res, elapsed = runner.infer(blobs_by_size[self._input_key(name)])
             return [(name, res, elapsed)]
 
         futures = [
-            (name, self.executor.submit(self.runners[name].infer, blobs_by_size[self.runners[name].imgsz]))
+            (name, self.executor.submit(self.runners[name].infer, blobs_by_size[self._input_key(name)]))
             for name in valid_names
         ]
         output = []

@@ -76,7 +76,7 @@ services:
       POSTGRES_URI: "${POSTGRES_URI:-}"
       QUEUE_NAME: ${WORKER_QUEUE_NAME:-queue_worker}
       MODELS_DIR: /models
-      ENABLED_MODELS: ${ENABLED_MODELS:-cude,rode,legibility,tilde}
+      ENABLED_MODELS: ${ENABLED_MODELS:-cude,rode,legibility,tilde,blanco}
       WORKER_PREFETCH_THREADS: ${WORKER_PREFETCH_THREADS:-2}
       WORKER_DB_BATCH_SIZE: ${WORKER_DB_BATCH_SIZE:-8}
       WORKER_DB_FLUSH_WINDOW_MS: ${WORKER_DB_FLUSH_WINDOW_MS:-15}

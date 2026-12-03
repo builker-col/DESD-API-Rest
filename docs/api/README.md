@@ -218,7 +218,7 @@ Convierte documentos en paralelo directo a `/shared-data` (`tmpfs`) y publica en
 - **Content-Type:** `multipart/form-data`
 - **Campos:**
   - `files` *(requerido, repetible)*: imágenes (`jpg`, `jpeg`, `png`), documentos (`pdf`, `tif`, `tiff`) o un `.zip`.
-  - `models` *(requerido)*: lista CSV de modelos válidos `{cude, rode, tilde, legibility}`.
+  - `models` *(requerido)*: lista CSV de modelos válidos `{cude, rode, tilde, legibility, blanco}`.
   - `task_id` *(opcional)*: identificador único; si se omite se genera automáticamente.
   - `source_path` *(opcional)*: prefijo de ruta de origen para registrar en `result_file` y mostrar en el reporte Excel.
 - **Respuesta `202 Accepted`:**
@@ -231,7 +231,7 @@ Convierte documentos en paralelo directo a `/shared-data` (`tmpfs`) y publica en
 ```bash
 curl -X POST http://localhost:5000/api/v1/worker \
   -H "Authorization: Bearer $TOKEN" \
-  -F "models=cude,rode,legibility,tilde" \
+  -F "models=cude,rode,legibility,tilde,blanco" \
   -F "task_id=lote_2026_01" \
   -F "files=@factura_1.pdf" \
   -F "files=@escaneo_2.tiff"
@@ -281,7 +281,7 @@ Lista las tareas visibles según el rol del usuario autenticado:
         "total_files_processed": 2,
         "total_items_expected": 80,
         "total_items_processed": 80,
-        "models": "cude,rode,legibility,tilde",
+        "models": "cude,rode,legibility,tilde,blanco",
         "current_file": "escaneo_2.tiff",
         "last_updated": "2026-11-26T00:10:01Z"
       }
@@ -311,7 +311,7 @@ Lee los resultados fila por fila desde la base configurada y escribe la respuest
   - Para inferencia (`worker`): columnas `task_id,nombre_archivo,pagina,confianza,nombre_clase,modelo,tiempo_inferencia`, seguidas de los campos adicionales y `file_path`.
   - Para duplicados (`dude`): columnas `task_id,filename,pagina1,pagina2,similitud` (y `message` si algún documento no tuvo duplicados), con `file_path` al final.
 - **`no_tecnico`:**
-  - Filtra únicamente hallazgos problemáticos con `nombre_clase` en: `inclinado`, `rotado`, `con corte de informacion`, `no legible`.
+  - Filtra únicamente hallazgos problemáticos con `nombre_clase` en: `inclinado`, `rotado`, `con corte de informacion`, `no legible` (con confianza `>= 80%`), además de `en blanco` y `dudosa` (del modelo `blanco`, siempre incluidos para revisión humana).
   - Requiere `confianza >= 80%` (acepta formato `"97.33%"` o numérico).
   - Convierte la confianza a etiqueta legible:
     - `>= 95%` → `muy probable`

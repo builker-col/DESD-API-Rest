@@ -10,7 +10,7 @@ sequenceDiagram
   API->>DB: Consulta tablas de detalle y JSON histórico por task_id, en orden de result_item.id
   loop Por cada fila (buffer de 64 KB)
     DB-->>API: Detalle relacional y campos de compatibilidad
-    API->>API: Filtra clases problemáticas y confianza >= 80%
+    API->>API: Filtra clases problemáticas (>=80%) y alertas de blanco (en blanco / dudosa)
     API->>API: Etiqueta confianza (muy probable / probable / quizás con error)
     API-->>C: Flush fragmento CSV
   end

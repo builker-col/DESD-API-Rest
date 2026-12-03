@@ -1,0 +1,55 @@
+{
+  "formato": 1,
+  "caracteristicas": "1",
+  "dpi": 200,
+  "lado_mayor": 1400,
+  "cnn_lado": 512,
+  "motores": [
+    "xgboost",
+    "mobilenet",
+    "cascada"
+  ],
+  "umbrales": {
+    "keep": 0.1,
+    "blank": 0.995
+  },
+  "preentrenamiento": "IMAGENET1K_V2",
+  "semilla": 42,
+  "epocas_maximas": 30,
+  "paciencia": 5,
+  "batch_size": 16,
+  "dispositivo": "mps",
+  "arquitectura": "arm64",
+  "versiones": {
+    "numpy": "2.5.5",
+    "opencv-python-headless": "5.1.0.95",
+    "pymupdf": "2.2",
+    "xgboost": "3.4.1",
+    "torch": "2.7.1",
+    "torchvision": "0.22.1",
+    "onnxruntime": "1.32.0"
+  },
+  "error_maximo_paridad_onnx": 5.960464477539063e-08,
+  "manifest_sha256": "bacf0555f63f1a4ac9185b942e1c36a6bd3d07e89264cb626e6cfba8111c3200",
+  "archivos_sha256": {
+    "xgboost.json": "1a5c365685420e86fd83e289cd94818957d3ac47d68a7734fd6cc37692222fb4",
+    "mobilenet.onnx": "ea4da17ceffe0acc4d89c809c968060f4753f50c940218cde395b91cb0bd4dda",
+    "evaluacion.json": "a2e70f2fa962070912aa8c2de9092fdd3742f80da17153bec3e0a530f6e8041b",
+    "predicciones.csv": "03c87b25ef2dcee230bb13fa6cd830be2d644b6620bb4c1962d9ea126f8c597a"
+  },
+  "fuentes_por_particion": {
+    "entrenamiento": {
+      "pdf_original": 37,
+      "variante_pdf": 259,
+      "procedural": 384
+    },
+    "validacion": {
+      "procedural": 144
+    },
+    "prueba": {
+      "procedural": 200
+    }
+  },
+  "criterio_checkpoint": "menor pérdida binaria en validacion",
+  "exclusion_automatica": false
+}

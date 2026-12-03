@@ -225,7 +225,7 @@ func ingestBatch(ctx context.Context, cfg config.Config, store Store, pub *queue
 
 	rawModels := tCfg["models"]
 	if rawModels == "" {
-		rawModels = "cude,rode,legibility,tilde"
+		rawModels = "cude,rode,legibility,tilde,blanco"
 	}
 	models := ingest.UniqueModels(rawModels)
 

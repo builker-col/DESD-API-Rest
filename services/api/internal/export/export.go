@@ -28,6 +28,11 @@ var problematicClasses = map[string]bool{
 	"no legible":               true,
 }
 
+var alwaysAlertClasses = map[string]bool{
+	"en blanco": true,
+	"dudosa":    true,
+}
+
 var nonTechnicalOrder = []string{
 	"task_id",
 	"nombre_archivo",
@@ -207,11 +212,12 @@ func StreamCSV(ctx context.Context, store ResultStore, w io.Writer, taskID, form
 
 		if formato == "no_tecnico" {
 			cls, _ := doc["nombre_clase"].(string)
-			if !problematicClasses[cls] {
+			alwaysAlert := alwaysAlertClasses[cls]
+			if !alwaysAlert && !problematicClasses[cls] {
 				return nil
 			}
 			conf := parseConfidence(doc["confianza"])
-			if conf < 80.0 {
+			if !alwaysAlert && conf < 80.0 {
 				return nil
 			}
 			doc["confianza"] = confidenceToLabel(conf)

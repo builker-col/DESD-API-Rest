@@ -48,7 +48,7 @@ type IngestedFile struct {
 }
 
 var (
-	ValidWorkerModels = map[string]bool{"rode": true, "cude": true, "tilde": true, "legibility": true}
+	ValidWorkerModels = map[string]bool{"rode": true, "cude": true, "tilde": true, "legibility": true, "blanco": true}
 	validDocExt       = map[string]bool{"pdf": true, "tif": true, "tiff": true}
 	validImgExt       = map[string]bool{"jpg": true, "jpeg": true, "png": true}
 	ignoredNames      = map[string]bool{".ds_store": true, "thumbs.db": true, "desktop.ini": true, ".gitkeep": true}

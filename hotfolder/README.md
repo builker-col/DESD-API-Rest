@@ -35,8 +35,8 @@ También puedes copiar archivos y `trigger.txt` directamente en la raíz de `hot
 
 ### Opción 1: `trigger.txt` (`clave=valor`)
 ```ini
-# Modelos de inferencia: cude,rode,legibility,tilde (o "dude" para detección de duplicados)
-models=cude,rode,legibility,tilde
+# Modelos de inferencia: cude,rode,legibility,tilde,blanco (o "dude" para detección de duplicados)
+models=cude,rode,legibility,tilde,blanco
 
 # Acción sobre los originales al terminar: move | delete | keep
 action=move
@@ -51,12 +51,12 @@ export=both
 # task_id=lote_noviembre_01
 # user=admin
 ```
-*(También acepta una sola línea simple con la lista de modelos, por ejemplo: `cude,rode,legibility,tilde`.)*
+*(También acepta una sola línea simple con la lista de modelos, por ejemplo: `cude,rode,legibility,tilde,blanco`.)*
 
 ### Opción 2: `trigger.json`
 ```json
 {
-  "models": ["cude", "rode", "legibility", "tilde"],
+  "models": ["cude", "rode", "legibility", "tilde", "blanco"],
   "action": "delete",
   "export": "both",
   "task_id": "lote_noviembre_01",
@@ -77,7 +77,7 @@ export=normal
 
 - **Archivos CSV:** se escriben atómicamente (`.tmp` → `.csv`) en `hotfolder/results/`:
   - `<task_id>.csv` (formato `normal`)
-  - `<task_id>_no_tecnico.csv` (formato `no_tecnico`, filtrado a hallazgos problemáticos con confianza `>= 80%`)
+  - `<task_id>_no_tecnico.csv` (formato `no_tecnico`, filtrado a hallazgos problemáticos con confianza `>= 80%`, además de `en blanco` y `dudosa` del modelo `blanco`)
 - **Visibilidad en API REST:** todos los lotes procesados por hot-folder quedan registrados en la base de datos configurada bajo el `user` configurado (incluyendo metadatos de archivo en `result_file`), por lo que pueden consultarse y descargarse también desde `GET /api/v1/task`, `GET /api/v1/export/{task_id}` y `GET /api/v1/export/{task_id}/metadata`.
 - **Aislamiento de fallos:** si un archivo dentro de un lote de 100 documentos está corrupto, se mueve únicamente ese archivo a `hotfolder/failed/<task_id>/` con el detalle en `error.txt`, y los otros 99 se procesan con normalidad.
 

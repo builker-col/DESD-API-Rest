@@ -50,7 +50,8 @@ func (s *SQLServerStore) ListFileReportRows(
 			       COUNT(CASE WHEN (
 			         item.class IN ('inclinado', 'rotado', 'con corte de informacion', 'no legible')
 			         AND item.confidence >= 80.0
-			       ) OR duplicate.similitud IS NOT NULL OR legacy_duplicate.found = 1 THEN 1 END) AS alerts_count,
+			       ) OR item.class IN ('en blanco', 'dudosa')
+			         OR duplicate.similitud IS NOT NULL OR legacy_duplicate.found = 1 THEN 1 END) AS alerts_count,
 			       COUNT(DISTINCT item.page) AS distinct_pages
 			FROM dbo.result_item ri
 			JOIN filtered_tasks ft ON ft.task_id = ri.task_id

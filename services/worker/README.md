@@ -1,6 +1,6 @@
 # Microservicio Worker de Inferencia IA (`services/worker`)
 
-Microservicio unificado en **Python 3.12** que carga los 4 modelos de calidad documental en un solo proceso, procesa imágenes desde `/shared-data` (`tmpfs`) usando un **pipeline solapado de 3 etapas**, persiste resultados en lote en **PostgreSQL o SQL Server** y limpia automáticamente los archivos temporales.
+Microservicio unificado en **Python 3.12** que carga los 5 modelos de calidad documental en un solo proceso, procesa imágenes desde `/shared-data` (`tmpfs`) usando un **pipeline solapado de 3 etapas**, persiste resultados en lote en **PostgreSQL o SQL Server** y limpia automáticamente los archivos temporales.
 
 ---
 
@@ -14,6 +14,7 @@ Montados en modo solo lectura desde `./models:/models:ro`:
 | `rode` | `rode/rode_v3.{onnx,xml}` | `960×960` | `rotado` / `no rotado` |
 | `legibility` | `legibility/legibility_v2.{onnx,xml}` | `960×960` | `legible` / `no legible` |
 | `tilde` | `tilde/tilde_v2.{onnx,xml}` | `640×640` | `inclinado` / `no inclinado` |
+| `blanco` | `blanco/{modelo.json,xgboost.json,mobilenet.onnx}` | `1400 px` (XGBoost) + `512×512` (ONNX) | `con contenido` / `dudosa` / `en blanco` |
 
 - **CPUs Intel (x86_64):** ejecuta automáticamente **OpenVINO IR** con `PERFORMANCE_HINT=LATENCY`.
 - **CPUs ARM64 / Apple Silicon / AMD:** ejecuta automáticamente **ONNX Runtime 1.24.4** (`ORT_ENABLE_ALL`, soporte completo opset 22).
@@ -44,7 +45,9 @@ Si una imagen falta o está corrupta, el worker limpia el archivo y responde `ba
 | `POSTGRES_URI` | — | URI de la instancia PostgreSQL externa |
 | `SQLSERVER_ODBC_URI` | — | URI SQLAlchemy `mssql+pyodbc` para SQL Server |
 | `MODELS_DIR` | `/models` | Carpeta raíz de modelos |
-| `ENABLED_MODELS` | `cude,rode,legibility,tilde` | Modelos a cargar en memoria |
+| `ENABLED_MODELS` | `cude,rode,legibility,tilde,blanco` | Modelos a cargar en memoria |
+| `MODEL_BLANCO_DIR` | `/models/blanco` | Carpeta del paquete del modelo `blanco` (`modelo.json`, `xgboost.json`, `mobilenet.onnx`) |
+| `MODEL_BLANCO_ENGINE` | `cascada` | Motor de inferencia para `blanco` (`cascada`, `xgboost` o `mobilenet`) |
 | `INFERENCE_NUM_THREADS` | `cpus // num_models` | Hilos de cómputo por modelo |
 | `WORKER_PREFETCH_THREADS` | `2` | Hilos dedicados a lectura y preprocesamiento |
 | `WORKER_DB_BATCH_SIZE` | `8` | Máximo de páginas por transacción |

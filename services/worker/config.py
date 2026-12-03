@@ -27,7 +27,7 @@ class Config:
     # Lista de modelos a cargar en memoria
     ENABLED_MODELS = [
         m.strip()
-        for m in os.getenv('ENABLED_MODELS', 'cude,rode,legibility,tilde').split(',')
+        for m in os.getenv('ENABLED_MODELS', 'cude,rode,legibility,tilde,blanco').split(',')
         if m.strip()
     ]
 
@@ -40,6 +40,14 @@ class Config:
 
     MODELS: dict[str, dict] = {}
     for _name in ENABLED_MODELS:
+        if _name == 'blanco':
+            _pkg_dir = os.getenv('MODEL_BLANCO_DIR', os.path.join(MODELS_DIR, 'blanco'))
+            MODELS[_name] = {
+                'type': 'blank_cascade',
+                'package_dir': _pkg_dir,
+                'engine': os.getenv('MODEL_BLANCO_ENGINE', 'cascada').strip().lower() or 'cascada',
+            }
+            continue
         _onnx_file, _xml_file = _DEFAULT_FILES[_name]
         _base = os.path.join(MODELS_DIR, _name)
         _onnx_path = os.getenv(f'MODEL_{_name.upper()}_ONNX_PATH', os.path.join(_base, _onnx_file))
@@ -47,6 +55,7 @@ class Config:
         _meta_path = os.getenv(f'MODEL_{_name.upper()}_METADATA_PATH', os.path.join(_base, 'metadata.yaml'))
         _meta = _load_yaml(_meta_path)
         MODELS[_name] = {
+            'type': 'yolo',
             'onnx_path': _onnx_path,
             'openvino_path': _xml_path,
             'metadata': _meta,
