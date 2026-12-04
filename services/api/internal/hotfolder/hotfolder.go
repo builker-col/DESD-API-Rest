@@ -12,7 +12,6 @@ import (
 
 	"desd-api/internal/config"
 	"desd-api/internal/converter"
-	"desd-api/internal/db"
 	"desd-api/internal/export"
 	"desd-api/internal/ingest"
 	"desd-api/internal/queue"
@@ -44,7 +43,7 @@ type Store interface {
 	ResolveUserID(ctx context.Context, username string) (int, error)
 	CreateTask(ctx context.Context, taskID string, userID int, totalFiles int, modelsCSV string) (int, error)
 	SetTaskStatus(ctx context.Context, resultID int, status string, totalFiles int) error
-	InsertResultFiles(ctx context.Context, resultID int, taskID string, files []db.ResultFile) error
+	ingest.FileRegistry
 	FinalizeIngestion(ctx context.Context, resultID int, totalFiles int, expectedItems int) (string, error)
 	UpdateResultFilesDir(ctx context.Context, taskID, dirPath string) error
 }
@@ -353,7 +352,8 @@ func ingestBatch(ctx context.Context, cfg config.Config, store Store, pub *queue
 	}
 
 	start := time.Now()
-	validFiles, totalPages, ingestedFiles := ingest.FilesStreaming(ctx, cfg, pub, taskID, models, isDuplicate, staged, func(in ingest.StagedInput, fErr error) {
+	batch := ingest.Batch{ResultID: resultID, TaskID: taskID, Source: "hotfolder", Files: store}
+	validFiles, totalPages := ingest.FilesStreaming(ctx, cfg, pub, batch, models, isDuplicate, staged, func(in ingest.StagedInput, fErr error) {
 		fmt.Printf("[hotfolder] Omitiendo %s: %v\n", in.Filename, fErr)
 		if action != "keep" {
 			moveToFailed(failedRoot, in.Path, taskID, fErr.Error())
@@ -365,27 +365,6 @@ func ingestBatch(ctx context.Context, cfg config.Config, store Store, pub *queue
 		_ = os.RemoveAll(filepath.Join(cfg.SharedDataDir, taskID))
 		_ = os.RemoveAll(batchProcDir)
 		return nil
-	}
-
-	if len(ingestedFiles) > 0 {
-		dbFiles := make([]db.ResultFile, 0, len(ingestedFiles))
-		for _, f := range ingestedFiles {
-			dbFiles = append(dbFiles, db.ResultFile{
-				Filename:    f.Filename,
-				FilePath:    f.FilePath,
-				Source:      "hotfolder",
-				Pages:       f.Pages,
-				SizeBytes:   f.SizeBytes,
-				FileFormat:  f.Metadata.Format,
-				DPIX:        f.Metadata.DPIX,
-				DPIY:        f.Metadata.DPIY,
-				HasOCR:      f.Metadata.HasOCR,
-				Compression: f.Metadata.Compression,
-			})
-		}
-		if err := store.InsertResultFiles(ctx, resultID, taskID, dbFiles); err != nil {
-			fmt.Printf("[ingest] Error guardando archivos de %s: %v\n", taskID, err)
-		}
 	}
 
 	if isDuplicate {

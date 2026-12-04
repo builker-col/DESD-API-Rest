@@ -66,6 +66,27 @@ def _cleanup_file(file_path: str) -> None:
             pass
 
 
+def _record_failure(task: dict, stage: str, exc: Exception) -> None:
+    """Cuenta la página como procesada y deja constancia del error."""
+    models = task.get('models') or ([task['model_name']] if 'model_name' in task else [])
+    try:
+        database_service.record_failed_page(
+            task_id=task.get('task_id', ''),
+            failed_items=max(1, len(models)),
+            current_file=task.get('filename', ''),
+            file_index=task.get('file_index') or 0,
+            result_file_id=task.get('result_file_id') or None,
+            page=task.get('page'),
+            models=models,
+            stage=stage,
+            error_code=type(exc).__name__,
+            message_id=task.get('message_id'),
+            attempt=task.get('attempt', 1),
+        )
+    except Exception as db_exc:
+        print(f"[{stage}] Error actualizando contador tras fallo: {db_exc}", flush=True)
+
+
 def _prefetch_loop() -> None:
     """Etapa 1: decodifica JPEG y genera blobs NCHW float32 mientras la etapa 2 infiere la página previa."""
     while True:
@@ -81,15 +102,7 @@ def _prefetch_loop() -> None:
         except Exception as exc:
             print(f"[prefetch] Error en {file_path}: {exc}", flush=True)
             _cleanup_file(file_path)
-            try:
-                database_service.record_failed_page(
-                    task_id=task.get('task_id', ''),
-                    failed_items=max(1, len(models)),
-                    current_file=task.get('filename', ''),
-                    file_index=task.get('file_index') or 0,
-                )
-            except Exception as db_exc:
-                print(f"[prefetch] Error actualizando contador tras fallo: {db_exc}", flush=True)
+            _record_failure(task, 'prefetch', exc)
             messaging_service.nack_threadsafe(delivery_tag, requeue=False)
         finally:
             raw_queue.task_done()
@@ -117,16 +130,7 @@ def _inference_loop() -> None:
         except Exception as exc:
             print(f"[inference] Error en {task.get('file_path')}: {exc}", flush=True)
             _cleanup_file(task['file_path'])
-            try:
-                models_list = task.get('models') or ([task['model_name']] if 'model_name' in task else [])
-                database_service.record_failed_page(
-                    task_id=task.get('task_id', ''),
-                    failed_items=max(1, len(models_list)),
-                    current_file=task.get('filename', ''),
-                    file_index=task.get('file_index') or 0,
-                )
-            except Exception as db_exc:
-                print(f"[inference] Error actualizando contador tras fallo: {db_exc}", flush=True)
+            _record_failure(task, 'inference', exc)
             messaging_service.nack_threadsafe(delivery_tag, requeue=False)
         finally:
             ready_queue.task_done()
@@ -152,6 +156,7 @@ def _db_writer_loop() -> None:
         records = [
             {
                 'task_id': task['task_id'],
+                'result_file_id': task.get('result_file_id'),
                 'items': items,
                 'current_file': task['filename'],
                 'file_index': task['file_index'],
@@ -180,6 +185,8 @@ def _db_writer_loop() -> None:
 def callback(ch, method, properties, body):
     """Recibe el mensaje de RabbitMQ y lo inyecta sin bloquear al pipeline de prefetch."""
     task = json.loads(body)
+    task['message_id'] = properties.message_id
+    task['attempt'] = 2 if method.redelivered else 1
     raw_queue.put((method.delivery_tag, task))
 
 

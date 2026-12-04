@@ -385,32 +385,12 @@ func (s *Server) handleWorkerUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	activityTarget(r, taskID)
-	validFiles, totalPages, ingestedFiles := ingest.FilesStreaming(r.Context(), s.cfg, s.pub, taskID, models, false, inputs, nil)
+	validFiles, totalPages := ingest.FilesStreaming(r.Context(), s.cfg, s.pub,
+		ingest.Batch{ResultID: resultID, TaskID: taskID, Source: "api", Files: s.store}, models, false, inputs, nil)
 	if validFiles == 0 || totalPages == 0 {
 		_ = s.store.SetTaskStatus(r.Context(), resultID, "FAILED", 0)
 		writeJSONError(w, http.StatusBadRequest, "No valid pages could be extracted")
 		return
-	}
-
-	if len(ingestedFiles) > 0 {
-		dbFiles := make([]db.ResultFile, 0, len(ingestedFiles))
-		for _, f := range ingestedFiles {
-			dbFiles = append(dbFiles, db.ResultFile{
-				Filename:    f.Filename,
-				FilePath:    f.FilePath,
-				Source:      "api",
-				Pages:       f.Pages,
-				SizeBytes:   f.SizeBytes,
-				FileFormat:  f.Metadata.Format,
-				DPIX:        f.Metadata.DPIX,
-				DPIY:        f.Metadata.DPIY,
-				HasOCR:      f.Metadata.HasOCR,
-				Compression: f.Metadata.Compression,
-			})
-		}
-		if err := s.store.InsertResultFiles(r.Context(), resultID, taskID, dbFiles); err != nil {
-			fmt.Printf("[ingest] Error guardando archivos de %s: %v\n", taskID, err)
-		}
 	}
 
 	if _, err := s.store.FinalizeIngestion(r.Context(), resultID, validFiles, totalPages*len(models)); err != nil {
@@ -456,32 +436,12 @@ func (s *Server) handleDuplicateUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	activityTarget(r, taskID)
-	validFiles, _, ingestedFiles := ingest.FilesStreaming(r.Context(), s.cfg, s.pub, taskID, []string{"dude"}, true, inputs, nil)
+	validFiles, _ := ingest.FilesStreaming(r.Context(), s.cfg, s.pub,
+		ingest.Batch{ResultID: resultID, TaskID: taskID, Source: "api", Files: s.store}, []string{"dude"}, true, inputs, nil)
 	if validFiles == 0 {
 		_ = s.store.SetTaskStatus(r.Context(), resultID, "FAILED", 0)
 		writeJSONError(w, http.StatusBadRequest, "No valid PDF/TIFF documents provided")
 		return
-	}
-
-	if len(ingestedFiles) > 0 {
-		dbFiles := make([]db.ResultFile, 0, len(ingestedFiles))
-		for _, f := range ingestedFiles {
-			dbFiles = append(dbFiles, db.ResultFile{
-				Filename:    f.Filename,
-				FilePath:    f.FilePath,
-				Source:      "api",
-				Pages:       f.Pages,
-				SizeBytes:   f.SizeBytes,
-				FileFormat:  f.Metadata.Format,
-				DPIX:        f.Metadata.DPIX,
-				DPIY:        f.Metadata.DPIY,
-				HasOCR:      f.Metadata.HasOCR,
-				Compression: f.Metadata.Compression,
-			})
-		}
-		if err := s.store.InsertResultFiles(r.Context(), resultID, taskID, dbFiles); err != nil {
-			fmt.Printf("[ingest] Error guardando archivos de %s: %v\n", taskID, err)
-		}
 	}
 
 	taskDir := filepath.Join(s.cfg.SharedDataDir, taskID)

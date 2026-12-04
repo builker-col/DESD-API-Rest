@@ -15,7 +15,30 @@ type ActivityEvent struct {
 	ActorName  string    `json:"actor_name"`
 	Action     string    `json:"action"`
 	TargetID   string    `json:"target_id,omitempty"`
-	HTTPStatus int       `json:"http_status"`
+	// HTTPStatus es 0 en los eventos de procesamiento.
+	HTTPStatus      int     `json:"http_status"`
+	EventSource     string  `json:"event_source"`
+	ResultID        *int    `json:"result_id,omitempty"`
+	ResultFileID    *int    `json:"result_file_id,omitempty"`
+	Filename        *string `json:"filename,omitempty"`
+	PageNumber      *int    `json:"page_number,omitempty"`
+	ModelName       *string `json:"model_name,omitempty"`
+	ProcessingStage *string `json:"processing_stage,omitempty"`
+	AttemptNumber   *int    `json:"attempt_number,omitempty"`
+	MessageID       *string `json:"message_id,omitempty"`
+	ErrorCode       *string `json:"error_code,omitempty"`
+}
+
+// taskTarget devuelve el lote al que apunta una acción HTTP, o nil si su
+// destino no es un lote.
+func (e ActivityEvent) taskTarget() *string {
+	switch e.Action {
+	case "audit_upload", "duplicate_upload", "task_deleted", "csv_requested", "metadata_csv_requested":
+		if e.TargetID != "" {
+			return &e.TargetID
+		}
+	}
+	return nil
 }
 
 type ActivityFilter struct {
@@ -47,21 +70,28 @@ type DailyUserProcessing struct {
 	ProcessingCounts
 }
 
+// RecordActivity guarda una acción HTTP. Los eventos de procesamiento los
+// escriben los workers.
 func (s *Store) RecordActivity(ctx context.Context, e ActivityEvent) error {
 	_, err := s.pool.Exec(ctx, `INSERT INTO activity_event
-		(actor_id, actor_name, action, target_id, http_status) VALUES ($1, $2, $3, $4, $5)`,
-		e.ActorID, e.ActorName, e.Action, e.TargetID, e.HTTPStatus)
+		(actor_id, actor_name, action, target_id, http_status, event_source, result_id)
+		VALUES ($1, $2, $3, $4, $5, 'HTTP', (SELECT id FROM result WHERE collection_id = $6))`,
+		e.ActorID, e.ActorName, e.Action, e.TargetID, e.HTTPStatus, e.taskTarget())
 	return err
 }
 
 func (s *SQLServerStore) RecordActivity(ctx context.Context, e ActivityEvent) error {
 	_, err := s.pool.ExecContext(ctx, `INSERT INTO dbo.activity_event
-		(actor_id, actor_name, action, target_id, http_status) VALUES (@p1, @p2, @p3, @p4, @p5)`,
-		e.ActorID, e.ActorName, e.Action, e.TargetID, e.HTTPStatus)
+		(actor_id, actor_name, action, target_id, http_status, event_source, result_id)
+		VALUES (@p1, @p2, @p3, @p4, @p5, 'HTTP', (SELECT id FROM dbo.result WHERE collection_id = @p6))`,
+		e.ActorID, e.ActorName, e.Action, e.TargetID, e.HTTPStatus, e.taskTarget())
 	return err
 }
 
-const activityColumns = "id, occurred_at, actor_id, actor_name, action, target_id, http_status"
+const activityColumns = `id, occurred_at, actor_id, actor_name, action, target_id, COALESCE(http_status, 0),
+	event_source, result_id, result_file_id,
+	(SELECT f.filename FROM {db}result_file f WHERE f.id = e.result_file_id),
+	page_number, model_name, processing_stage, attempt_number, message_id, error_code`
 
 func activityConditions(f ActivityFilter, placeholder string) (string, []any) {
 	where := []string{"occurred_at >= " + fmt.Sprintf(placeholder, 1), "occurred_at < " + fmt.Sprintf(placeholder, 2)}
@@ -79,7 +109,7 @@ func activityConditions(f ActivityFilter, placeholder string) (string, []any) {
 
 func (s *Store) ListActivity(ctx context.Context, f ActivityFilter) ([]ActivityEvent, error) {
 	where, args := activityConditions(f, "$%d")
-	query := "SELECT " + activityColumns + " FROM activity_event WHERE " + where +
+	query := "SELECT " + strings.ReplaceAll(activityColumns, "{db}", "") + " FROM activity_event e WHERE " + where +
 		fmt.Sprintf(" ORDER BY id DESC LIMIT $%d", len(args)+1)
 	rows, err := s.pool.Query(ctx, query, append(args, f.Limit)...)
 	if err != nil {
@@ -91,8 +121,8 @@ func (s *Store) ListActivity(ctx context.Context, f ActivityFilter) ([]ActivityE
 
 func (s *SQLServerStore) ListActivity(ctx context.Context, f ActivityFilter) ([]ActivityEvent, error) {
 	where, args := activityConditions(f, "@p%d")
-	query := fmt.Sprintf("SELECT TOP (@p%d) ", len(args)+1) + activityColumns +
-		" FROM dbo.activity_event WHERE " + where + " ORDER BY id DESC"
+	query := fmt.Sprintf("SELECT TOP (@p%d) ", len(args)+1) + strings.ReplaceAll(activityColumns, "{db}", "dbo.") +
+		" FROM dbo.activity_event e WHERE " + where + " ORDER BY id DESC"
 	rows, err := s.pool.QueryContext(ctx, query, append(args, f.Limit)...)
 	if err != nil {
 		return nil, err
@@ -111,7 +141,9 @@ func scanActivity(rows activityRows) ([]ActivityEvent, error) {
 	events := make([]ActivityEvent, 0)
 	for rows.Next() {
 		var e ActivityEvent
-		if err := rows.Scan(&e.ID, &e.OccurredAt, &e.ActorID, &e.ActorName, &e.Action, &e.TargetID, &e.HTTPStatus); err != nil {
+		if err := rows.Scan(&e.ID, &e.OccurredAt, &e.ActorID, &e.ActorName, &e.Action, &e.TargetID, &e.HTTPStatus,
+			&e.EventSource, &e.ResultID, &e.ResultFileID, &e.Filename, &e.PageNumber, &e.ModelName,
+			&e.ProcessingStage, &e.AttemptNumber, &e.MessageID, &e.ErrorCode); err != nil {
 			return nil, err
 		}
 		e.OccurredAt = e.OccurredAt.UTC()
@@ -131,7 +163,7 @@ const processingQuery = `
 		FROM {db}result r
 		JOIN {user} u ON u.id = r.user_id
 		LEFT JOIN {db}result_status rs ON rs.result_id = r.id
-		WHERE r.created_at >= {from} AND r.created_at < {until}{filters}
+		WHERE r.deleted_at IS NULL AND r.created_at >= {from} AND r.created_at < {until}{filters}
 	),
 	files_by_task AS (
 		SELECT rf.result_id, SUM(CAST(1 AS bigint)) AS files, SUM(CAST(rf.pages AS bigint)) AS pages

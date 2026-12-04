@@ -169,11 +169,15 @@ curl -fsS -G -H "Authorization: Bearer $TOKEN" \
       "actor_name": "operador",
       "action": "csv_requested",
       "target_id": "lote_2026_11",
-      "http_status": 200
+      "http_status": 200,
+      "event_source": "HTTP",
+      "result_id": 12
     }
   ]
 }
 ```
+
+Los eventos con `event_source: "PROCESSING"` los escriben los workers (`page_failed`, `document_failed`). Tienen `http_status: 0` y pueden incluir `result_file_id`, `filename`, `page_number`, `model_name`, `processing_stage`, `attempt_number`, `message_id` y `error_code`.
 
 | Acción | Operación registrada | `target_id` cuando aplica |
 |---|---|---|
@@ -294,14 +298,14 @@ Lista las tareas visibles según el rol del usuario autenticado:
 Devuelve el objeto de tarea individual con su estado detallado.
 
 #### `DELETE /api/v1/task/{task_id}`
-Elimina la tarea, su estado, todos los registros asociados en `result_item` y cualquier archivo residual en `/shared-data/{task_id}` (requiere ser el propietario; devuelve `204 No Content`).
+Marca la tarea como eliminada (`result.deleted_at`) y borra sus archivos temporales en `/shared-data/{task_id}` (requiere ser el propietario; devuelve `204 No Content`). Deja de aparecer en consultas y reportes; sus registros se conservan y el `task_id` no se puede reutilizar.
 
 ---
 
 ### Exportación CSV en streaming
 
 #### `GET /api/v1/export/{task_id}`
-Lee los resultados fila por fila desde la base configurada y escribe la respuesta HTTP como `text/csv; charset=utf-8`. Las filas se leen en orden ascendente por `result_item.id`. Las tablas de detalle aportan los campos estructurados y `result_item.data` conserva los encabezados dinámicos, campos adicionales y formatos históricos.
+Lee los resultados fila por fila desde la base configurada y escribe la respuesta HTTP como `text/csv; charset=utf-8`. Las filas se leen en orden ascendente por `result_item.id`. Los campos salen de `result_item.data` y la ruta, de `result_file`.
 
 - **Query params:**
   - `formato` *(opcional)*: `normal` *(defecto)* | `no_tecnico`

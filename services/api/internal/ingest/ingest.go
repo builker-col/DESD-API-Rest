@@ -14,6 +14,7 @@ import (
 
 	"desd-api/internal/config"
 	"desd-api/internal/converter"
+	"desd-api/internal/db"
 	"desd-api/internal/queue"
 )
 
@@ -24,6 +25,8 @@ type WorkerPageMessage struct {
 	Models    []string `json:"models"`
 	Page      int      `json:"page"`
 	FileIndex int      `json:"file_index"`
+	// ResultFileID enlaza los resultados con su fila de result_file.
+	ResultFileID int `json:"result_file_id"`
 }
 
 type DuplicateTaskMessage struct {
@@ -39,12 +42,19 @@ type StagedInput struct {
 	SizeBytes  int64
 }
 
-type IngestedFile struct {
-	Metadata  converter.FileMetadata
-	Filename  string
-	FilePath  string
-	Pages     int
-	SizeBytes int64
+// FileRegistry persiste los archivos de un lote.
+type FileRegistry interface {
+	InsertResultFile(ctx context.Context, resultID int, taskID string, file db.ResultFile) (int, error)
+	SetResultFilePages(ctx context.Context, fileID, pages int) error
+	DeleteResultFile(ctx context.Context, fileID int) error
+}
+
+// Batch identifica el lote que se está ingiriendo.
+type Batch struct {
+	ResultID int
+	TaskID   string
+	Source   string
+	Files    FileRegistry
 }
 
 var (
@@ -88,12 +98,13 @@ func FilesStreaming(
 	ctx context.Context,
 	cfg config.Config,
 	pub *queue.Publisher,
-	taskID string,
+	batch Batch,
 	models []string,
 	isDuplicate bool,
 	inputs []StagedInput,
 	onFileError func(in StagedInput, err error),
-) (int, int, []IngestedFile) {
+) (int, int) {
+	taskID := batch.TaskID
 	taskSharedDir := filepath.Join(cfg.SharedDataDir, taskID)
 	_ = os.MkdirAll(taskSharedDir, 0o777)
 
@@ -122,8 +133,6 @@ func FilesStreaming(
 
 	var validFiles int64
 	var totalPages int64
-	var mu sync.Mutex
-	ingested := make([]IngestedFile, 0, len(inputs))
 	var wg sync.WaitGroup
 
 	for w := 0; w < workers; w++ {
@@ -131,7 +140,7 @@ func FilesStreaming(
 		go func() {
 			defer wg.Done()
 			for in := range jobsCh {
-				vc, pages, recs, err := ingestSingle(ctx, cfg, pub, taskID, taskSharedDir, models, isDuplicate, in)
+				vc, pages, err := ingestSingle(ctx, cfg, pub, batch, taskSharedDir, models, isDuplicate, in)
 				if err != nil {
 					if onFileError != nil {
 						onFileError(in, err)
@@ -142,28 +151,24 @@ func FilesStreaming(
 				}
 				atomic.AddInt64(&validFiles, int64(vc))
 				atomic.AddInt64(&totalPages, int64(pages))
-				if len(recs) > 0 {
-					mu.Lock()
-					ingested = append(ingested, recs...)
-					mu.Unlock()
-				}
 			}
 		}()
 	}
 	wg.Wait()
 
-	return int(atomic.LoadInt64(&validFiles)), int(atomic.LoadInt64(&totalPages)), ingested
+	return int(atomic.LoadInt64(&validFiles)), int(atomic.LoadInt64(&totalPages))
 }
 
 func ingestSingle(
 	ctx context.Context,
 	cfg config.Config,
 	pub *queue.Publisher,
-	taskID, taskSharedDir string,
+	batch Batch,
+	taskSharedDir string,
 	models []string,
 	isDuplicate bool,
 	in StagedInput,
-) (int, int, []IngestedFile, error) {
+) (int, int, error) {
 	lower := strings.ToLower(filepath.Base(in.Filename))
 	ext := strings.TrimPrefix(filepath.Ext(lower), ".")
 	basePath := strings.TrimSpace(in.SourcePath)
@@ -174,20 +179,19 @@ func ingestSingle(
 	if ext == "zip" {
 		zr, err := zip.OpenReader(in.Path)
 		if err != nil {
-			return 0, 0, nil, err
+			return 0, 0, err
 		}
 		defer zr.Close()
 
 		tmpDir, err := os.MkdirTemp(cfg.SharedDataDir, "__zip_*")
 		if err != nil {
-			return 0, 0, nil, err
+			return 0, 0, err
 		}
 		defer os.RemoveAll(tmpDir)
 
 		vc := 0
 		pages := 0
 		innerIdx := 0
-		var recs []IngestedFile
 		for _, zf := range zr.File {
 			if zf.FileInfo().IsDir() || IsIgnoredFile(filepath.Base(zf.Name)) {
 				continue
@@ -201,61 +205,102 @@ func ingestSingle(
 
 			rc, err := zf.Open()
 			if err != nil {
-				return vc, pages, recs, err
+				return vc, pages, err
 			}
 			extractedPath := filepath.Join(tmpDir, fmt.Sprintf("%d_%s", innerIdx, innerName))
 			outF, err := os.Create(extractedPath)
 			if err != nil {
 				_ = rc.Close()
-				return vc, pages, recs, err
+				return vc, pages, err
 			}
 			written, cpErr := io.Copy(outF, rc)
 			_ = rc.Close()
 			_ = outF.Close()
 			if cpErr != nil {
-				return vc, pages, recs, cpErr
+				return vc, pages, cpErr
 			}
 
-			c, p, err := convertAndStreamOne(ctx, cfg, pub, in.Index, fmt.Sprintf("%d_%d", in.Index, innerIdx), extractedPath, innerName, innerExt, taskID, taskSharedDir, models, isDuplicate)
+			c, p, err := ingestDocument(ctx, cfg, pub, batch, db.ResultFile{
+				Filename:  innerName,
+				FilePath:  basePath + "/" + zf.Name,
+				SizeBytes: written,
+			}, in.Index, fmt.Sprintf("%d_%d", in.Index, innerIdx), extractedPath, innerExt, taskSharedDir, models, isDuplicate)
 			if err != nil {
-				return vc, pages, recs, err
+				return vc, pages, err
 			}
-			metadata := converter.InspectFileMetadata(ctx, extractedPath)
 			_ = os.Remove(extractedPath)
 			vc += c
 			pages += p
-			recs = append(recs, IngestedFile{
-				Metadata:  metadata,
-				Filename:  innerName,
-				FilePath:  basePath + "/" + zf.Name,
-				Pages:     p,
-				SizeBytes: written,
-			})
 		}
 		if vc == 0 {
-			return 0, 0, nil, fmt.Errorf("ZIP sin archivos soportados: %s", in.Filename)
+			return 0, 0, fmt.Errorf("ZIP sin archivos soportados: %s", in.Filename)
 		}
-		return vc, pages, recs, nil
+		return vc, pages, nil
 	}
 
-	vc, pages, err := convertAndStreamOne(ctx, cfg, pub, in.Index, strconv.Itoa(in.Index), in.Path, lower, ext, taskID, taskSharedDir, models, isDuplicate)
-	if err != nil {
-		return 0, pages, nil, err
-	}
-	return vc, pages, []IngestedFile{{
-		Metadata:  converter.InspectFileMetadata(ctx, in.Path),
+	vc, pages, err := ingestDocument(ctx, cfg, pub, batch, db.ResultFile{
 		Filename:  lower,
 		FilePath:  basePath,
-		Pages:     pages,
 		SizeBytes: in.SizeBytes,
-	}}, nil
+	}, in.Index, strconv.Itoa(in.Index), in.Path, ext, taskSharedDir, models, isDuplicate)
+	if err != nil {
+		return 0, pages, err
+	}
+	return vc, pages, nil
+}
+
+// ingestDocument registra el archivo antes de convertirlo, porque los workers
+// pueden guardar resultados mientras la conversión sigue en curso.
+func ingestDocument(
+	ctx context.Context,
+	cfg config.Config,
+	pub *queue.Publisher,
+	batch Batch,
+	file db.ResultFile,
+	fileIdx int,
+	prefixID, srcPath, ext, taskSharedDir string,
+	models []string,
+	isDuplicate bool,
+) (int, int, error) {
+	if !validDocExt[ext] && !validImgExt[ext] {
+		return 0, 0, fmt.Errorf("extensión no soportada: %s", file.Filename)
+	}
+	if isDuplicate && validImgExt[ext] {
+		return 0, 0, fmt.Errorf("detección de duplicados solo soporta PDF/TIFF: %s", file.Filename)
+	}
+
+	metadata := converter.InspectFileMetadata(ctx, srcPath)
+	file.Source = batch.Source
+	file.FileFormat = metadata.Format
+	file.DPIX = metadata.DPIX
+	file.DPIY = metadata.DPIY
+	file.HasOCR = metadata.HasOCR
+	file.Compression = metadata.Compression
+	fileID, err := batch.Files.InsertResultFile(ctx, batch.ResultID, batch.TaskID, file)
+	if err != nil {
+		return 0, 0, fmt.Errorf("registrando %s: %w", file.Filename, err)
+	}
+
+	vc, pages, convErr := convertAndStreamOne(ctx, cfg, pub, fileIdx, fileID, prefixID, srcPath, file.Filename, ext, batch.TaskID, taskSharedDir, models, isDuplicate)
+
+	// El registro debe quedar consistente aunque el cliente haya cancelado.
+	dbCtx := context.WithoutCancel(ctx)
+	if convErr != nil && pages == 0 {
+		err = batch.Files.DeleteResultFile(dbCtx, fileID)
+	} else {
+		err = batch.Files.SetResultFilePages(dbCtx, fileID, pages)
+	}
+	if err != nil {
+		fmt.Printf("[ingest] Error actualizando el registro de %s: %v\n", file.Filename, err)
+	}
+	return vc, pages, convErr
 }
 
 func convertAndStreamOne(
 	ctx context.Context,
 	cfg config.Config,
 	pub *queue.Publisher,
-	fileIdx int,
+	fileIdx, fileID int,
 	prefixID, srcPath, lowerName, ext, taskID, taskSharedDir string,
 	models []string,
 	isDuplicate bool,
@@ -272,12 +317,13 @@ func convertAndStreamOne(
 
 		onPage := func(pageNum int, imgPath string) error {
 			return pub.PublishJSON(ctx, cfg.WorkerQueue, WorkerPageMessage{
-				Filename:  lowerName,
-				FilePath:  imgPath,
-				TaskID:    taskID,
-				Models:    models,
-				Page:      pageNum,
-				FileIndex: fileIdx,
+				Filename:     lowerName,
+				FilePath:     imgPath,
+				TaskID:       taskID,
+				Models:       models,
+				Page:         pageNum,
+				FileIndex:    fileIdx,
+				ResultFileID: fileID,
 			})
 		}
 		baseNoExt := strings.TrimSuffix(lowerName, filepath.Ext(lowerName))
@@ -305,12 +351,13 @@ func convertAndStreamOne(
 			return 0, 0, err
 		}
 		if err := pub.PublishJSON(ctx, cfg.WorkerQueue, WorkerPageMessage{
-			Filename:  lowerName,
-			FilePath:  dst,
-			TaskID:    taskID,
-			Models:    models,
-			Page:      1,
-			FileIndex: fileIdx,
+			Filename:     lowerName,
+			FilePath:     dst,
+			TaskID:       taskID,
+			Models:       models,
+			Page:         1,
+			FileIndex:    fileIdx,
+			ResultFileID: fileID,
 		}); err != nil {
 			return 1, 0, err
 		}

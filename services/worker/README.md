@@ -25,7 +25,7 @@ Montados en modo solo lectura desde `./models:/models:ro`:
 
 1. **Etapa 1 — Prefetch (`WORKER_PREFETCH_THREADS=2`):** lee el JPEG de `tmpfs` una sola vez (`cv2.imread`) y genera los tensores NCHW `float32` con `cv2.dnn.blobFromImage` (C++/SIMD, sin copias `float64`). Los modelos con igual resolución (`cude`, `rode`, `legibility` → `960×960`) **comparten exactamente el mismo tensor**.
 2. **Etapa 2 — Inferencia paralela:** ejecuta todos los modelos solicitados para esa página en paralelo mediante `ThreadPoolExecutor` (liberando el GIL) mientras la etapa 1 ya decodifica la página siguiente.
-3. **Etapa 3 — Escritura en microlotes**. Agrupa hasta `WORKER_DB_BATCH_SIZE` páginas durante `WORKER_DB_FLUSH_WINDOW_MS`. En una sola transacción inserta los resultados en `result_item` y actualiza de forma atómica `result_status` por tarea. Un trigger sincroniza las predicciones con `result_prediction` en la misma transacción. Después elimina los temporales y confirma los mensajes a RabbitMQ.
+3. **Etapa 3 — Escritura en microlotes**. Agrupa hasta `WORKER_DB_BATCH_SIZE` páginas durante `WORKER_DB_FLUSH_WINDOW_MS`. En una sola transacción inserta los resultados en `result_item` y actualiza de forma atómica `result_status` por tarea. Un trigger resume cada página en `result_prediction` en la misma transacción; las páginas que fallan se registran en `activity_event`. Después elimina los temporales y confirma los mensajes a RabbitMQ.
 
 ### Tolerancia a fallos (DLQ)
 Si una imagen falta o está corrupta, el worker limpia el archivo y responde `basic_nack(requeue=False)`, enrutando el mensaje a `queue_worker_dlq` vía exchange `desd.dlx` sin detener el servicio.

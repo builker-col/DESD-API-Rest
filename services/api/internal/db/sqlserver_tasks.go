@@ -89,7 +89,7 @@ func (s *SQLServerStore) GetTaskStatusString(ctx context.Context, taskID string)
 		SELECT TOP (1) rs.status
 		FROM dbo.result_status rs
 		JOIN dbo.result r ON r.id = rs.result_id
-		WHERE r.collection_id = @p1
+		WHERE r.collection_id = @p1 AND r.deleted_at IS NULL
 	`, taskID).Scan(&status)
 	if err == sql.ErrNoRows {
 		return "", nil
@@ -105,7 +105,7 @@ func (s *SQLServerStore) GetTaskByCollectionID(ctx context.Context, taskID strin
 		FROM dbo.result r
 		LEFT JOIN dbo.[user] u ON u.id = r.user_id
 		LEFT JOIN dbo.result_status rs ON rs.result_id = r.id
-		WHERE r.collection_id = @p1
+		WHERE r.collection_id = @p1 AND r.deleted_at IS NULL
 	`, taskID))
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -171,65 +171,17 @@ func (s *SQLServerStore) ListTasks(ctx context.Context, allowedUserIDs []int, st
 	return out, rows.Err()
 }
 
+// DeleteTask marca el lote como borrado y conserva su traza. El collection_id
+// sigue reservado.
 func (s *SQLServerStore) DeleteTask(ctx context.Context, taskID string) error {
-	tx, err := s.pool.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	var resID int
-	err = tx.QueryRowContext(ctx, `SELECT id FROM dbo.result WITH (UPDLOCK) WHERE collection_id = @p1`, taskID).Scan(&resID)
-	if err == sql.ErrNoRows {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	// Items might be stored without result_id. Files and linked items cascade.
-	if _, err := tx.ExecContext(ctx, `DELETE FROM dbo.result_item WHERE task_id = @p1`, taskID); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM dbo.result_status WHERE result_id = @p1`, resID); err != nil {
-		return err
-	}
-	_, err = tx.ExecContext(ctx, `DELETE FROM dbo.result WHERE id = @p1`, resID)
-	if err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err := s.pool.ExecContext(ctx, `
+		UPDATE dbo.result SET deleted_at = @p1, updated_at = @p1
+		WHERE collection_id = @p2 AND deleted_at IS NULL
+	`, time.Now().UTC(), taskID)
+	return err
 }
 
 // --- Result Files & Excel Reporting ---
-
-func (s *SQLServerStore) InsertResultFiles(ctx context.Context, resultID int, taskID string, files []ResultFile) error {
-	if len(files) == 0 {
-		return nil
-	}
-	tx, err := s.pool.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-
-	now := time.Now().UTC()
-	for _, f := range files {
-		src := f.Source
-		if src == "" {
-			src = "api"
-		}
-		_, err := tx.ExecContext(ctx, `
-			INSERT INTO dbo.result_file (result_id, task_id, filename, file_path, source, pages, size_bytes, created_at,
-			                         file_format, dpi_x, dpi_y, has_ocr, compression)
-			VALUES (@p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9, @p10, @p11, @p12, @p13)
-		`, resultID, taskID, f.Filename, f.FilePath, src, f.Pages, f.SizeBytes, now,
-			f.FileFormat, f.DPIX, f.DPIY, f.HasOCR, f.Compression)
-		if err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
-}
 
 func (s *SQLServerStore) UpdateResultFilesDir(ctx context.Context, taskID, dirPath string) error {
 	if dirPath == "" {
@@ -252,7 +204,7 @@ func sqlServerIDList(ids []int) string {
 }
 
 func sqlServerTaskFilters(allowedUserIDs []int, statusFilter string) ([]string, []any) {
-	var where []string
+	where := []string{"r.deleted_at IS NULL"}
 	var args []any
 	if len(allowedUserIDs) == 1 {
 		where = append(where, "r.user_id = @p1")

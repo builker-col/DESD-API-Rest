@@ -77,7 +77,9 @@ Para Docker Compose, consulta la [configuración de SQL Server externo](../../RE
 
 La API aplica `003_activity.sql` en PostgreSQL y `004_activity.sql` en SQL Server durante el arranque. Se crea `activity_event` con un índice por actor e ID, y se agregan índices de fecha y usuario sobre `result` para las estadísticas. La versión aplicada queda en `desd_schema_migrations` del esquema correspondiente. Los eventos se registran desde el arranque de esta versión. Las estadísticas usan los lotes existentes.
 
-En un despliegue SQL Server anterior a la migración de resultados, actualiza los dos consumidores antes de arrancar la API con las migraciones nuevas. [Orden de actualización en SQL Server](../../README.md#sql-server-externo)
+## Migración del modelo de datos
+
+`005_data_model.sql` en PostgreSQL y `006_data_model.sql` en SQL Server añaden el borrado lógico de lotes, el enlace de resultados con su archivo, las predicciones por página y los eventos de procesamiento. `006_blank_prediction.sql` (PostgreSQL) y `007_blank_prediction.sql` (SQL Server) agregan el modelo de páginas en blanco a las predicciones. Requiere actualizar a la vez la API y los dos workers. [Orden de actualización](../../README.md#sql-server-externo)
 
 ## Metadatos de archivos
 

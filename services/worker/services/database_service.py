@@ -26,7 +26,7 @@ class DatabaseService:
             raise ValueError(f"DB_ENGINE no válido: {Config.DB_ENGINE}")
 
         schema = "dbo" if self.sqlserver else None
-        required_tables = {"result", "result_status", "result_item"}
+        required_tables = {"result", "result_status", "result_item", "result_file", "activity_event", "user"}
         required_status_cols = {"total_items_expected", "total_items_processed"}
         for attempt in range(1, 31):
             metadata = MetaData()
@@ -35,7 +35,12 @@ class DatabaseService:
                 resolve_fks=False,
             )
             tables = {table.name: table for table in metadata.tables.values()}
-            if required_tables.issubset(tables) and required_status_cols.issubset(tables["result_status"].c.keys()):
+            if (
+                required_tables.issubset(tables)
+                and required_status_cols.issubset(tables["result_status"].c.keys())
+                and "result_file_id" in tables["result_item"].c
+                and "event_source" in tables["activity_event"].c
+            ):
                 break
             if attempt == 30:
                 raise RuntimeError(f"El esquema de resultados en {Config.DB_ENGINE} está incompleto")
@@ -44,6 +49,9 @@ class DatabaseService:
 
         self.results_table = tables["result"]
         self.result_item_table = tables["result_item"]
+        self.result_file_table = tables["result_file"]
+        self.activity_table = tables["activity_event"]
+        self.user_table = tables["user"]
         status_table = tables["result_status"]
         columns = status_table.c
         processed = func.coalesce(columns.total_items_processed, 0) + bindparam("added")
@@ -82,6 +90,14 @@ class DatabaseService:
             select(self.results_table.c.id).where(self.results_table.c.collection_id == task_id)
         )
 
+    def _get_file_pk(self, connection: Connection, result_pk: int, filename: str) -> int | None:
+        """Resuelve el archivo por nombre para mensajes que no traen result_file_id."""
+        files = self.result_file_table.c
+        ids = connection.scalars(
+            select(files.id).where(files.result_id == result_pk, files.filename == filename)
+        ).all()
+        return ids[0] if len(ids) == 1 else None
+
     def flush_page_batch(self, records: list[dict[str, Any]]) -> None:
         """Inserta los resultados en lote y actualiza los contadores por tarea."""
         if not records:
@@ -98,6 +114,7 @@ class DatabaseService:
             task_id = str(record["task_id"])
             all_rows.extend({
                 "task_id": task_id,
+                "result_file_id": record.get("result_file_id") or None,
                 "data": json.dumps(item, ensure_ascii=False, allow_nan=False) if self.sqlserver else item,
                 "created_at": now,
             } for item in items)
@@ -114,8 +131,17 @@ class DatabaseService:
 
         with self.engine.begin() as connection:
             result_ids = {task_id: self._get_result_pk(connection, task_id) for task_id in task_agg}
+            file_ids: dict[tuple[int, str], int | None] = {}
             for row in all_rows:
-                row["result_id"] = result_ids[row["task_id"]]
+                result_pk = row["result_id"] = result_ids[row["task_id"]]
+                if result_pk is None:
+                    row["result_file_id"] = None
+                elif row["result_file_id"] is None:
+                    item = row["data"] if isinstance(row["data"], dict) else json.loads(row["data"])
+                    key = (result_pk, item.get("nombre_archivo", ""))
+                    if key not in file_ids:
+                        file_ids[key] = self._get_file_pk(connection, *key)
+                    row["result_file_id"] = file_ids[key]
             # SQL Server rejects OUTPUT without INTO on tables with a trigger.
             connection.execute(insert(self.result_item_table).inline(), all_rows)
 
@@ -133,10 +159,19 @@ class DatabaseService:
         failed_items: int,
         current_file: str = "",
         file_index: int = 0,
+        *,
+        result_file_id: int | None = None,
+        page: int | None = None,
+        models: list[str] | None = None,
+        stage: str = "",
+        error_code: str = "",
+        message_id: str | None = None,
+        attempt: int = 1,
     ) -> None:
-        """Avanza el progreso por los resultados esperados de una página enviada a DLQ."""
+        """Avanza el progreso de una página enviada a DLQ y registra el fallo."""
         if failed_items <= 0:
             return
+        now = self._now()
         with self.engine.begin() as connection:
             result_pk = self._get_result_pk(connection, str(task_id))
             if result_pk is None:
@@ -147,9 +182,35 @@ class DatabaseService:
                     "added": failed_items,
                     "max_file_idx": file_index or 0,
                     "filename": current_file or "",
-                    "updated_at": self._now(),
+                    "updated_at": now,
                     "result_pk": result_pk,
                 },
+            )
+            results, users = self.results_table.c, self.user_table.c
+            actor_id, actor_name = connection.execute(
+                select(users.id, users.username)
+                .join_from(self.results_table, self.user_table, results.user_id == users.id)
+                .where(results.id == result_pk)
+            ).one()
+            if result_file_id is None and current_file:
+                result_file_id = self._get_file_pk(connection, result_pk, current_file)
+            event = {
+                "actor_id": actor_id,
+                "actor_name": actor_name,
+                "action": "page_failed",
+                "target_id": str(task_id),
+                "event_source": "PROCESSING",
+                "result_id": result_pk,
+                "result_file_id": result_file_id,
+                "page_number": page,
+                "processing_stage": stage or None,
+                "attempt_number": attempt,
+                "message_id": message_id,
+                "error_code": error_code[:64] or None,
+            }
+            connection.execute(
+                insert(self.activity_table),
+                [{**event, "model_name": model} for model in (models or [None])],
             )
 
     def close(self) -> None:

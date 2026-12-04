@@ -26,7 +26,7 @@ class DatabaseService:
             raise ValueError(f"DB_ENGINE no válido: {Config.DB_ENGINE}")
 
         schema = "dbo" if self.sqlserver else None
-        required_tables = {"result", "result_status", "result_item"}
+        required_tables = {"result", "result_status", "result_item", "result_file", "activity_event", "user"}
         for attempt in range(1, 31):
             metadata = MetaData()
             metadata.reflect(
@@ -34,7 +34,11 @@ class DatabaseService:
                 resolve_fks=False,
             )
             tables = {table.name: table for table in metadata.tables.values()}
-            if required_tables.issubset(tables):
+            if (
+                required_tables.issubset(tables)
+                and "result_file_id" in tables["result_item"].c
+                and "event_source" in tables["activity_event"].c
+            ):
                 break
             if attempt == 30:
                 raise RuntimeError(f"El esquema de resultados en {Config.DB_ENGINE} está incompleto")
@@ -44,9 +48,54 @@ class DatabaseService:
         self.results_table = tables["result"]
         self.result_status_table = tables["result_status"]
         self.result_item_table = tables["result_item"]
+        self.result_file_table = tables["result_file"]
+        self.activity_table = tables["activity_event"]
+        self.user_table = tables["user"]
 
     def _result_id(self, task_id: str):
         return select(self.results_table.c.id).where(self.results_table.c.collection_id == task_id)
+
+    def _file_id(self, connection, result_id: int, filename: str) -> int | None:
+        files = self.result_file_table.c
+        ids = connection.scalars(
+            select(files.id).where(files.result_id == result_id, files.filename == filename)
+        ).all()
+        return ids[0] if len(ids) == 1 else None
+
+    def record_failure(
+        self,
+        task_id: Any,
+        *,
+        filename: str = "",
+        error_code: str = "",
+        message_id: str | None = None,
+        attempt: int = 1,
+    ) -> None:
+        """Registra en la actividad un lote de duplicados que no se pudo procesar."""
+        results, users = self.results_table.c, self.user_table.c
+        with self.engine.begin() as connection:
+            row = connection.execute(
+                select(results.id, users.id, users.username)
+                .join_from(self.results_table, self.user_table, results.user_id == users.id)
+                .where(results.collection_id == str(task_id))
+            ).first()
+            if row is None:
+                return
+            result_id, actor_id, actor_name = row
+            connection.execute(insert(self.activity_table).values(
+                actor_id=actor_id,
+                actor_name=actor_name,
+                action="document_failed",
+                target_id=str(task_id),
+                event_source="PROCESSING",
+                result_id=result_id,
+                result_file_id=self._file_id(connection, result_id, filename) if filename else None,
+                model_name="dude",
+                processing_stage="duplicate",
+                attempt_number=attempt,
+                message_id=message_id,
+                error_code=error_code[:64] or None,
+            ))
 
     def save_result_item(self, task_id: Any, data: dict[str, Any]) -> None:
         self.save_result_items(task_id, [data])
@@ -68,8 +117,13 @@ class DatabaseService:
         ]
         with self.engine.begin() as connection:
             result_id = connection.scalar(self._result_id(task_id))
-            for row in rows:
+            file_ids: dict[str, int | None] = {}
+            for row, item in zip(rows, items):
+                filename = item.get("filename", "")
+                if result_id is not None and filename not in file_ids:
+                    file_ids[filename] = self._file_id(connection, result_id, filename)
                 row["result_id"] = result_id
+                row["result_file_id"] = file_ids.get(filename)
             # SQL Server rejects OUTPUT without INTO on tables with a trigger.
             connection.execute(insert(self.result_item_table).inline(), rows)
 

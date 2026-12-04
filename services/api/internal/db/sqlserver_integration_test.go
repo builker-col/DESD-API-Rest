@@ -60,7 +60,8 @@ func TestSQLServerPersistence(t *testing.T) {
 	resultID, err := store.CreateTask(ctx, taskID, user.ID, 1, "cude")
 	check(err)
 	defer store.DeleteTask(ctx, taskID)
-	check(store.InsertResultFiles(ctx, resultID, taskID, []ResultFile{{Filename: "Álbum.pdf", Pages: 2, SizeBytes: 2048}}))
+	_, err = store.InsertResultFile(ctx, resultID, taskID, ResultFile{Filename: "Álbum.pdf", Pages: 2, SizeBytes: 2048})
+	check(err)
 	check(store.UpdateResultFilesDir(ctx, taskID, "/documentos/"))
 
 	// Seed the result items a Python worker will write once it supports SQL Server.
@@ -139,9 +140,15 @@ func TestSQLServerPersistence(t *testing.T) {
 	}
 
 	check(reopened.DeleteTask(ctx, taskID))
-	exists, err := reopened.HasResultItems(ctx, taskID)
+	listed, err := reopened.ListTasks(ctx, []int{user.ID}, "", "", "")
 	check(err)
-	if exists {
-		t.Fatal("result items survived task deletion")
+	report, err = reopened.ListFileReportRows(ctx, []int{user.ID}, "", nil, nil)
+	check(err)
+	if len(listed) != 0 || len(report) != 0 {
+		t.Fatalf("deleted task still visible: %+v %+v", listed, report)
 	}
+	_, err = store.pool.ExecContext(ctx, `
+		DELETE FROM dbo.result_status WHERE result_id = @p1;
+		DELETE FROM dbo.result WHERE id = @p1;`, resultID)
+	check(err)
 }

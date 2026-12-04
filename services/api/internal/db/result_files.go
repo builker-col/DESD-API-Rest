@@ -1,6 +1,9 @@
 package db
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 func (s *Store) ListResultFileMetadata(ctx context.Context, resultID int) ([]ResultFile, error) {
 	rows, err := s.pool.Query(ctx, `
@@ -40,4 +43,58 @@ func scanResultFileMetadata(rows interface {
 		files = append(files, f)
 	}
 	return files, rows.Err()
+}
+
+// InsertResultFile registra un archivo antes de publicar sus páginas, para que
+// los workers puedan referenciarlo.
+func (s *Store) InsertResultFile(ctx context.Context, resultID int, taskID string, f ResultFile) (int, error) {
+	var id int
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO result_file (result_id, task_id, filename, file_path, source, pages, size_bytes, created_at,
+		                         file_format, dpi_x, dpi_y, has_ocr, compression)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		RETURNING id
+	`, resultFileArgs(resultID, taskID, f, time.Now())...).Scan(&id)
+	return id, err
+}
+
+func (s *SQLServerStore) InsertResultFile(ctx context.Context, resultID int, taskID string, f ResultFile) (int, error) {
+	var id int
+	err := s.pool.QueryRowContext(ctx, `
+		INSERT INTO dbo.result_file (result_id, task_id, filename, file_path, source, pages, size_bytes, created_at,
+		                             file_format, dpi_x, dpi_y, has_ocr, compression)
+		OUTPUT INSERTED.id
+		VALUES (@p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9, @p10, @p11, @p12, @p13)
+	`, resultFileArgs(resultID, taskID, f, time.Now().UTC())...).Scan(&id)
+	return id, err
+}
+
+func resultFileArgs(resultID int, taskID string, f ResultFile, createdAt time.Time) []any {
+	source := f.Source
+	if source == "" {
+		source = "api"
+	}
+	return []any{resultID, taskID, f.Filename, f.FilePath, source, f.Pages, f.SizeBytes, createdAt,
+		f.FileFormat, f.DPIX, f.DPIY, f.HasOCR, f.Compression}
+}
+
+func (s *Store) SetResultFilePages(ctx context.Context, fileID, pages int) error {
+	_, err := s.pool.Exec(ctx, `UPDATE result_file SET pages = $1 WHERE id = $2`, pages, fileID)
+	return err
+}
+
+func (s *SQLServerStore) SetResultFilePages(ctx context.Context, fileID, pages int) error {
+	_, err := s.pool.ExecContext(ctx, `UPDATE dbo.result_file SET pages = @p1 WHERE id = @p2`, pages, fileID)
+	return err
+}
+
+// DeleteResultFile retira un archivo del que no se publicó ninguna página.
+func (s *Store) DeleteResultFile(ctx context.Context, fileID int) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM result_file WHERE id = $1`, fileID)
+	return err
+}
+
+func (s *SQLServerStore) DeleteResultFile(ctx context.Context, fileID int) error {
+	_, err := s.pool.ExecContext(ctx, `DELETE FROM dbo.result_file WHERE id = @p1`, fileID)
+	return err
 }

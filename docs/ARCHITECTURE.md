@@ -46,7 +46,7 @@ sequenceDiagram
     W->>TMP: Etapa 1 (Prefetch): cv2.imread + blobFromImage (960/640)
     W->>W: Etapa 2 (Inferencia): 5 modelos en paralelo (YOLO + cascada blanco)
     W->>DB: Inserta en result_item y actualiza el progreso en una transacción
-    Note right of DB: El trigger también guarda el detalle en result_prediction
+    Note right of DB: El trigger resume cada página en result_prediction
     W->>TMP: Elimina JPEG y directorio vacío (os.rmdir)
     W->>RMQ: basic_ack (thread-safe)
     API->>DB: FinalizeIngestion (UPDATE atómico expected = total, status = COMPLETED si ya terminó)
@@ -85,7 +85,7 @@ Para soportar streaming real (el worker puede terminar antes o después de que l
 
 ## 4. Modelo de datos
 
-Ambos motores usan las mismas entidades. `result` representa el lote, `result_status` guarda progreso, `result_file` registra los archivos y `result_item` identifica cada fila de resultado y su orden. La escritura en `result_item.data` sincroniza `result_prediction` o `result_duplicate` mediante un trigger. La API lee el detalle relacional y utiliza el JSON para preservar los formatos históricos de las exportaciones.
+Ambos motores usan las mismas entidades. `result` representa el lote, `result_status` guarda progreso, `result_file` registra cada archivo antes de publicar sus páginas y `result_item` guarda cada resultado en `data`, enlazado a su archivo. Un trigger sobre `result_item` mantiene `result_prediction` (una fila por lote, archivo y página; cada bit indica si se usó el modelo) y `result_duplicate`. Las clases detectadas se consultan en `result_item.data`, de donde salen las exportaciones. Eliminar un lote marca `result.deleted_at`: deja de listarse y de contar en reportes, conserva su traza y mantiene reservado el `task_id`.
 
 PostgreSQL almacena el JSON en `JSONB` y el estado en un enum. SQL Server usa `nvarchar(max)` con validación `ISJSON` y `varchar` con una restricción `CHECK` para los estados. [Modelo de datos](api/er-model.mmd) · [Migraciones PostgreSQL](../services/api/internal/db/migrations/postgres) · [Migraciones SQL Server](../services/api/internal/db/migrations/sqlserver)
 
@@ -97,7 +97,11 @@ erDiagram
     RESULT ||--|| RESULT_STATUS : tracks
     RESULT ||--o{ RESULT_FILE : registers
     RESULT o|--o{ RESULT_ITEM : contains
-    RESULT_ITEM ||--o| RESULT_PREDICTION : details
+    RESULT ||--o{ RESULT_PREDICTION : summarizes
+    RESULT_FILE ||--o{ RESULT_PREDICTION : pages
+    RESULT_FILE o|--o{ RESULT_ITEM : produces
+    RESULT o|--o{ ACTIVITY_EVENT : traces
+    RESULT_FILE o|--o{ ACTIVITY_EVENT : traces
     RESULT_ITEM ||--o| RESULT_DUPLICATE : details
 
     USER {
@@ -127,10 +131,11 @@ erDiagram
 
     RESULT {
       int id PK
-      varchar collection_id "task_id indexado"
+      varchar collection_id UK "task_id público"
       int user_id FK
       timestamp created_at
       timestamp updated_at
+      timestamp deleted_at "borrado lógico"
     }
 
     RESULT_STATUS {
@@ -166,23 +171,33 @@ erDiagram
     RESULT_ITEM {
       int id PK
       int result_id FK "ON DELETE CASCADE"
+      int result_file_id FK "junto con result_id"
       varchar task_id "indexado"
-      jsonb data "JSON de compatibilidad"
+      json data "JSON de compatibilidad"
       timestamp created_at
     }
 
     RESULT_PREDICTION {
-      int result_item_id PK,FK
-      text nombre_archivo
-      int pagina
-      text modelo "cude|rode|legibility|tilde|blanco"
-      text nombre_clase
-      numeric confianza_pct
-      numeric tiempo_inferencia
+      bigint id PK
+      int result_id FK
+      int result_file_id FK "junto con result_id"
+      int pagina "única por lote y archivo"
+      bit rotacion "1 si se usó el modelo"
+      numeric rotacion_confianza_pct
+      bit inclinacion
+      numeric inclinacion_confianza_pct
+      bit corte
+      numeric corte_confianza_pct
+      bit legibilidad
+      numeric legibilidad_confianza_pct
+      bit blanco
+      numeric blanco_confianza_pct
+      numeric tiempo_inferencia "total por página"
     }
 
     RESULT_DUPLICATE {
-      int result_item_id PK,FK
+      bigint id PK
+      int result_item_id FK,UK
       text filename
       int pagina1
       int pagina2
@@ -192,18 +207,27 @@ erDiagram
 
     ACTIVITY_EVENT {
       bigint id PK
-      timestamptz occurred_at
-      int actor_id "ID registrado al realizar la acción"
+      timestamp occurred_at
+      int actor_id "referencia histórica"
       varchar actor_name
       varchar action
       varchar target_id
-      smallint http_status
+      smallint http_status "NULL en PROCESSING"
+      varchar event_source "HTTP|PROCESSING"
+      int result_id FK
+      int result_file_id FK "junto con result_id"
+      int page_number
+      varchar model_name
+      varchar processing_stage
+      int attempt_number
+      varchar message_id
+      varchar error_code
     }
 ```
 
 ### Bitácora y estadísticas
 
-La API registra en `activity_event` los inicios de sesión exitosos y las solicitudes seleccionadas que llegan a su controlador, junto con su estado HTTP. El ID y nombre del autor se guardan como los tenía al realizar la acción. La bitácora comienza con la versión `003` en PostgreSQL y la `004` en SQL Server. Los errores de escritura se registran en el log de la API.
+La API registra en `activity_event` los inicios de sesión exitosos y las solicitudes seleccionadas que llegan a su controlador, junto con su estado HTTP. El ID y nombre del autor se guardan como los tenía al realizar la acción. La bitácora comienza con la versión `003` en PostgreSQL y la `004` en SQL Server. Los errores de escritura se registran en el log de la API. Los workers añaden eventos `PROCESSING` cuando falla una página o un lote de duplicados, con archivo, página, modelo, etapa, intento y código de error.
 
 Las estadísticas agrupan `result`, `result_status` y `result_file` por fecha de creación del lote y usuario. Para tareas históricas sin archivos registrados consultan `result_item` y deduplican predicciones de una misma página. La migración crea los índices de `result` por fecha y por usuario más fecha. [Contrato HTTP](api/README.md#estadísticas-y-bitácora)
 

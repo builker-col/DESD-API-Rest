@@ -224,9 +224,9 @@ Los nuevos lotes de Hot-Folder entran por `inbox` de la ruta configurada y los C
 
    Si `API_PORT` está definido solo en `.env`, usa ese valor en el comando `curl`.
 
-En un despliegue SQL Server existente, actualiza primero todas las instancias de `worker` y `duplicate` y después la API. La migración de resultados instala un trigger en `result_item`; los servicios actualizados son compatibles con el esquema anterior y con el trigger. La cuenta que aplica la migración también necesita crear vistas y alterar `dbo.result_item`.
+La migración del modelo de datos (`006` en SQL Server, `005` en PostgreSQL) no es compatible con versiones anteriores de los servicios. En un despliegue existente, espera a que se vacíen las colas, haz una copia de seguridad, detén `api`, `worker` y `duplicate`, y arranca los tres con la versión nueva. La cuenta que aplica la migración necesita crear y eliminar tablas, vistas, funciones y triggers.
 
-La migración rellena `result_prediction` y `result_duplicate` con el historial y sincroniza las nuevas escrituras. Las exportaciones consultan las tablas de detalle y conservan `result_item.data` para respetar campos adicionales y formatos históricos.
+La migración enlaza el historial de `result_item` con `result_file` por nombre y reconstruye `result_prediction` y `result_duplicate` a partir de `result_item.data`.
 
 La API aplica las migraciones pendientes en cada arranque. En una base vacía crea todas las tablas y registra cada versión. La bitácora se incorpora en la versión `004` de SQL Server y en la `003` de PostgreSQL; los metadatos de archivos en `result_file` se incorporan en la versión `005` de SQL Server y en la `004` de PostgreSQL. Para comprobar el registro, ejecuta esta consulta en la base de la aplicación:
 

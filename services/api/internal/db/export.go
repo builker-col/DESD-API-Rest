@@ -7,21 +7,19 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// La ruta sale del archivo enlazado; los resultados sin enlace se asocian por
+// nombre cuando no es ambiguo.
 const postgresResultExport = `
-		SELECT item.data, prediction.nombre_archivo, prediction.pagina::text, prediction.modelo,
-		       prediction.nombre_clase, prediction.confianza_pct::text, prediction.tiempo_inferencia::text,
-		       duplicate.filename, duplicate.pagina1::text, duplicate.pagina2::text,
-		       duplicate.similitud::text, duplicate.message, files.file_path
+		SELECT item.data, COALESCE(linked.file_path, files.file_path)
 		FROM result_item item
-		LEFT JOIN result_prediction prediction ON prediction.result_item_id = item.id
-		LEFT JOIN result_duplicate duplicate ON duplicate.result_item_id = item.id
+		LEFT JOIN result_file linked ON linked.id = item.result_file_id
 		LEFT JOIN (
 			SELECT LOWER(filename) AS filename,
 			       CASE WHEN MIN(file_path) = MAX(file_path) THEN MIN(file_path) END AS file_path
 			FROM result_file WHERE task_id = $1
 			GROUP BY LOWER(filename)
-		) files ON files.filename = LOWER(COALESCE(prediction.nombre_archivo, duplicate.filename,
-		                                           item.data->>'nombre_archivo', item.data->>'filename'))
+		) files ON item.result_file_id IS NULL
+		       AND files.filename = LOWER(COALESCE(item.data->>'nombre_archivo', item.data->>'filename'))
 		WHERE item.task_id = $1
 		ORDER BY item.id
 	`

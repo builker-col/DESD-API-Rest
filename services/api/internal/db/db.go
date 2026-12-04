@@ -720,7 +720,7 @@ func (s *Store) GetTaskStatusString(ctx context.Context, taskID string) (string,
 		SELECT rs.status::text
 		FROM result_status rs
 		JOIN result r ON r.id = rs.result_id
-		WHERE r.collection_id = $1
+		WHERE r.collection_id = $1 AND r.deleted_at IS NULL
 		LIMIT 1
 	`, taskID).Scan(&status)
 	if err == pgx.ErrNoRows {
@@ -737,7 +737,7 @@ func (s *Store) GetTaskByCollectionID(ctx context.Context, taskID string) (*Resu
 		FROM result r
 		LEFT JOIN "user" u ON u.id = r.user_id
 		LEFT JOIN result_status rs ON rs.result_id = r.id
-		WHERE r.collection_id = $1
+		WHERE r.collection_id = $1 AND r.deleted_at IS NULL
 		LIMIT 1
 	`, taskID))
 	if err == pgx.ErrNoRows {
@@ -772,7 +772,7 @@ func (s *Store) ListTasks(ctx context.Context, allowedUserIDs []int, statusFilte
 		dir = "ASC"
 	}
 
-	var where []string
+	where := []string{"r.deleted_at IS NULL"}
 	var args []any
 	argIdx := 1
 	if len(allowedUserIDs) == 1 {
@@ -823,61 +823,17 @@ func (s *Store) ListTasks(ctx context.Context, allowedUserIDs []int, statusFilte
 	return out, rows.Err()
 }
 
+// DeleteTask marca el lote como borrado y conserva su traza. El collection_id
+// sigue reservado.
 func (s *Store) DeleteTask(ctx context.Context, taskID string) error {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-
-	var resID int
-	err = tx.QueryRow(ctx, `SELECT id FROM result WHERE collection_id = $1 LIMIT 1`, taskID).Scan(&resID)
-	if err == pgx.ErrNoRows {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	_, _ = tx.Exec(ctx, `DELETE FROM result_item WHERE task_id = $1`, taskID)
-	_, _ = tx.Exec(ctx, `DELETE FROM result_file WHERE result_id = $1`, resID)
-	_, _ = tx.Exec(ctx, `DELETE FROM result_status WHERE result_id = $1`, resID)
-	_, err = tx.Exec(ctx, `DELETE FROM result WHERE id = $1`, resID)
-	if err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+	_, err := s.pool.Exec(ctx, `
+		UPDATE result SET deleted_at = $1, updated_at = $1
+		WHERE collection_id = $2 AND deleted_at IS NULL
+	`, time.Now().UTC(), taskID)
+	return err
 }
 
 // --- Result Files & Excel Reporting ---
-
-func (s *Store) InsertResultFiles(ctx context.Context, resultID int, taskID string, files []ResultFile) error {
-	if len(files) == 0 {
-		return nil
-	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-
-	now := time.Now()
-	for _, f := range files {
-		src := f.Source
-		if src == "" {
-			src = "api"
-		}
-		_, err := tx.Exec(ctx, `
-			INSERT INTO result_file (result_id, task_id, filename, file_path, source, pages, size_bytes, created_at,
-			                         file_format, dpi_x, dpi_y, has_ocr, compression)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-		`, resultID, taskID, f.Filename, f.FilePath, src, f.Pages, f.SizeBytes, now,
-			f.FileFormat, f.DPIX, f.DPIY, f.HasOCR, f.Compression)
-		if err != nil {
-			return err
-		}
-	}
-	return tx.Commit(ctx)
-}
 
 func (s *Store) UpdateResultFilesDir(ctx context.Context, taskID, dirPath string) error {
 	if dirPath == "" {
@@ -902,7 +858,7 @@ func (s *Store) ListFileReportRows(
 		return []FileReportRow{}, nil
 	}
 
-	var where []string
+	where := []string{"r.deleted_at IS NULL"}
 	var args []any
 	argIdx := 1
 
@@ -963,25 +919,17 @@ func (s *Store) ListFileReportRows(
 			           WHERE (CASE WHEN item.class IN ('inclinado', 'rotado', 'con corte de informacion', 'no legible')
 			                       THEN item.confidence >= 80.0 ELSE false END)
 			              OR item.class IN ('en blanco', 'dudosa')
-			              OR duplicate.similitud IS NOT NULL OR ri.data ? 'similitud'
+			              OR ri.data ? 'similitud'
 			       )::int AS alerts_count,
 			       COUNT(DISTINCT item.page)::int AS distinct_pages
 			FROM result_item ri
 			JOIN filtered_tasks ft ON ft.task_id = ri.task_id
-			LEFT JOIN result_prediction prediction ON prediction.result_item_id = ri.id
-			LEFT JOIN result_duplicate duplicate ON duplicate.result_item_id = ri.id
 			CROSS JOIN LATERAL (
-			    SELECT LOWER(COALESCE(prediction.nombre_archivo, duplicate.filename,
-			                          ri.data->>'nombre_archivo', ri.data->>'filename', '')) AS fname,
-			           COALESCE(prediction.nombre_clase, ri.data->>'nombre_clase') AS class,
-			           CASE WHEN prediction.pagina::text = ri.data->>'pagina' THEN prediction.pagina::text
-			                ELSE ri.data->>'pagina' END AS page,
-			           CASE WHEN prediction.confianza_pct >= 0
-			                     AND round(prediction.confianza_pct, 2)::text || '%' = ri.data->>'confianza'
-			                THEN prediction.confianza_pct
-			                ELSE COALESCE(NULLIF(regexp_replace(COALESCE(ri.data->>'confianza', '0'),
-			                                                      '[^0-9.]', '', 'g'), '')::double precision, 0)
-			           END AS confidence
+			    SELECT LOWER(COALESCE(ri.data->>'nombre_archivo', ri.data->>'filename', '')) AS fname,
+			           ri.data->>'nombre_clase' AS class,
+			           ri.data->>'pagina' AS page,
+			           COALESCE(NULLIF(regexp_replace(COALESCE(ri.data->>'confianza', '0'),
+			                                          '[^0-9.]', '', 'g'), '')::double precision, 0) AS confidence
 			) item
 			GROUP BY ri.task_id, item.fname
 		)

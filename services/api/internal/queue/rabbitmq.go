@@ -2,6 +2,7 @@ package queue
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"sync"
@@ -142,6 +143,7 @@ func (p *Publisher) PublishJSON(ctx context.Context, queueName string, payload a
 	}
 	return p.ch.PublishWithContext(ctx, "", queueName, false, false, amqp.Publishing{
 		DeliveryMode: amqp.Persistent,
+		MessageId:    newMessageID(),
 		ContentType:  "application/json",
 		Body:         body,
 	})
@@ -156,4 +158,9 @@ func (p *Publisher) Close() {
 	if p.conn != nil {
 		_ = p.conn.Close()
 	}
+}
+
+// newMessageID permite seguir un mensaje en los eventos de procesamiento.
+func newMessageID() string {
+	return rand.Text()
 }

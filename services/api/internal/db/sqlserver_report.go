@@ -51,34 +51,22 @@ func (s *SQLServerStore) ListFileReportRows(
 			         item.class IN ('inclinado', 'rotado', 'con corte de informacion', 'no legible')
 			         AND item.confidence >= 80.0
 			       ) OR item.class IN ('en blanco', 'dudosa')
-			         OR duplicate.similitud IS NOT NULL OR legacy_duplicate.found = 1 THEN 1 END) AS alerts_count,
+			         OR duplicate.found = 1 THEN 1 END) AS alerts_count,
 			       COUNT(DISTINCT item.page) AS distinct_pages
 			FROM dbo.result_item ri
 			JOIN filtered_tasks ft ON ft.task_id = ri.task_id
-			LEFT JOIN dbo.result_prediction prediction ON prediction.result_item_id = ri.id
-			LEFT JOIN dbo.result_duplicate duplicate ON duplicate.result_item_id = ri.id
 			CROSS APPLY (VALUES (
-			    LOWER(COALESCE(
-			        CASE WHEN DATALENGTH(prediction.nombre_archivo) <= 8000 THEN prediction.nombre_archivo END,
-			        CASE WHEN DATALENGTH(duplicate.filename) <= 8000 THEN duplicate.filename END,
-			        JSON_VALUE(ri.data, '$.nombre_archivo'), JSON_VALUE(ri.data, '$.filename'), N''
-			    )) COLLATE Latin1_General_100_BIN2,
-			    COALESCE(prediction.nombre_clase, JSON_VALUE(ri.data, '$.nombre_clase')) COLLATE Latin1_General_100_BIN2,
-			    CASE WHEN CONVERT(nvarchar(11), prediction.pagina) COLLATE Latin1_General_100_BIN2 = JSON_VALUE(ri.data, '$.pagina')
-			         THEN CONVERT(nvarchar(11), prediction.pagina) ELSE JSON_VALUE(ri.data, '$.pagina')
-			    END COLLATE Latin1_General_100_BIN2,
-			    CASE WHEN prediction.confianza_pct >= 0
-			              AND CONVERT(nvarchar(32), CONVERT(decimal(19, 2), prediction.confianza_pct)) + N'%'
-			                  COLLATE Latin1_General_100_BIN2 = JSON_VALUE(ri.data, '$.confianza')
-			         THEN prediction.confianza_pct
-			         ELSE dbo.desd_report_confidence(JSON_VALUE(ri.data, '$.confianza'))
-			    END
+			    LOWER(COALESCE(JSON_VALUE(ri.data, '$.nombre_archivo'), JSON_VALUE(ri.data, '$.filename'), N''))
+			        COLLATE Latin1_General_100_BIN2,
+			    JSON_VALUE(ri.data, '$.nombre_clase') COLLATE Latin1_General_100_BIN2,
+			    JSON_VALUE(ri.data, '$.pagina') COLLATE Latin1_General_100_BIN2,
+			    dbo.desd_report_confidence(JSON_VALUE(ri.data, '$.confianza'))
 			)) item(fname, class, page, confidence)
 			OUTER APPLY (
 			    SELECT TOP (1) 1 AS found
 			    FROM OPENJSON(ri.data)
-			    WHERE duplicate.similitud IS NULL AND [key] = N'similitud'
-			) legacy_duplicate
+			    WHERE [key] = N'similitud'
+			) duplicate
 			GROUP BY ri.task_id, item.fname
 		)
 		SELECT ft.user_id, ft.username, ft.user_role, ft.task_id, rf.filename, rf.file_path,

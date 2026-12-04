@@ -5,7 +5,11 @@ erDiagram
   RESULT ||--|| RESULT_STATUS : tracks
   RESULT ||--o{ RESULT_FILE : registers
   RESULT o|--o{ RESULT_ITEM : contains
-  RESULT_ITEM ||--o| RESULT_PREDICTION : details
+  RESULT ||--o{ RESULT_PREDICTION : summarizes
+  RESULT_FILE ||--o{ RESULT_PREDICTION : pages
+  RESULT_FILE o|--o{ RESULT_ITEM : produces
+  RESULT o|--o{ ACTIVITY_EVENT : traces
+  RESULT_FILE o|--o{ ACTIVITY_EVENT : traces
   RESULT_ITEM ||--o| RESULT_DUPLICATE : details
 
   USER {
@@ -35,10 +39,11 @@ erDiagram
 
   RESULT {
     int id PK
-    varchar collection_id "task_id indexado"
+    varchar collection_id UK "task_id público"
     int user_id FK
     timestamp created_at
     timestamp updated_at
+    timestamp deleted_at "borrado lógico"
   }
 
   RESULT_STATUS {
@@ -74,23 +79,33 @@ erDiagram
   RESULT_ITEM {
     int id PK
     int result_id FK "ON DELETE CASCADE"
+    int result_file_id FK "junto con result_id"
     varchar task_id "indexado"
-    jsonb data "JSON de compatibilidad"
+    json data "JSON de compatibilidad"
     timestamp created_at
   }
 
   RESULT_PREDICTION {
-    int result_item_id PK,FK
-    text nombre_archivo
-    int pagina
-    text modelo "cude|rode|legibility|tilde|blanco"
-    text nombre_clase
-    numeric confianza_pct
-    numeric tiempo_inferencia
+    bigint id PK
+    int result_id FK
+    int result_file_id FK "junto con result_id"
+    int pagina "única por lote y archivo"
+    bit rotacion "1 si se usó el modelo"
+    numeric rotacion_confianza_pct
+    bit inclinacion
+    numeric inclinacion_confianza_pct
+    bit corte
+    numeric corte_confianza_pct
+    bit legibilidad
+    numeric legibilidad_confianza_pct
+    bit blanco
+    numeric blanco_confianza_pct
+    numeric tiempo_inferencia "total por página"
   }
 
   RESULT_DUPLICATE {
-    int result_item_id PK,FK
+    bigint id PK
+    int result_item_id FK,UK
     text filename
     int pagina1
     int pagina2
@@ -100,10 +115,19 @@ erDiagram
 
   ACTIVITY_EVENT {
     bigint id PK
-    timestamptz occurred_at
-    int actor_id "ID registrado al realizar la acción"
+    timestamp occurred_at
+    int actor_id "referencia histórica"
     varchar actor_name
     varchar action
     varchar target_id
-    smallint http_status
+    smallint http_status "NULL en PROCESSING"
+    varchar event_source "HTTP|PROCESSING"
+    int result_id FK
+    int result_file_id FK "junto con result_id"
+    int page_number
+    varchar model_name
+    varchar processing_stage
+    int attempt_number
+    varchar message_id
+    varchar error_code
   }
