@@ -25,6 +25,9 @@ services:
     environment:
       API_LISTEN_ADDR: ":5000"
       DB_ENGINE: postgres
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-production}
+      SENTRY_TRACES_SAMPLE_RATE: ${SENTRY_TRACES_SAMPLE_RATE:-0.01}
       RABBITMQ_HOST: rabbitmq
       RABBITMQ_USER: ${RABBITMQ_USER:-user}
       RABBITMQ_PASS: ${RABBITMQ_PASS:-password}
@@ -44,6 +47,7 @@ services:
       HOTFOLDER_ROOT: /hotfolder
       HOTFOLDER_POLL_INTERVAL: ${HOTFOLDER_POLL_INTERVAL:-0.5}
       HOTFOLDER_DEFAULT_USER: ${HOTFOLDER_DEFAULT_USER:-admin}
+      HOTFOLDER_EMPRESA_ID: ${HOTFOLDER_EMPRESA_ID:-}
     volumes:
       - shared-data:/shared-data
       - type: bind
@@ -68,6 +72,9 @@ services:
     restart: unless-stopped
     environment:
       DB_ENGINE: postgres
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-production}
+      SENTRY_TRACES_SAMPLE_RATE: ${SENTRY_TRACES_SAMPLE_RATE:-0.01}
       RABBITMQ_HOST: rabbitmq
       RABBITMQ_USER: ${RABBITMQ_USER:-user}
       RABBITMQ_PASS: ${RABBITMQ_PASS:-password}
@@ -101,6 +108,9 @@ services:
     restart: unless-stopped
     environment:
       DB_ENGINE: postgres
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-production}
+      SENTRY_TRACES_SAMPLE_RATE: ${SENTRY_TRACES_SAMPLE_RATE:-0.01}
       RABBITMQ_HOST: rabbitmq
       RABBITMQ_USER: ${RABBITMQ_USER:-user}
       RABBITMQ_PASS: ${RABBITMQ_PASS:-password}

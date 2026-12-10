@@ -292,6 +292,12 @@ docker compose up -d --scale worker=2 --scale duplicate=2
 - Colas activas: `queue_worker`, `queue_dude`
 - Colas de mensajes fallidos (exchange `desd.dlx`): `queue_worker_dlq`, `queue_dude_dlq`
 
+### Reporte de errores (GlitchTip)
+Con `SENTRY_DSN` en `.env`, la API, `worker` y `duplicate` envían sus errores a GlitchTip mediante el SDK de Sentry. Sin esa variable, el reporte queda desactivado.
+- **API:** pánicos de los handlers, respuestas `5xx` agrupadas por ruta, fallos de arranque (base de datos, RabbitMQ) y errores del hot-folder.
+- **Workers:** páginas o documentos que fallan y se envían a la DLQ, y errores al guardar resultados. Cada evento lleva las etiquetas `service`, `stage` y `task_id`.
+- `SENTRY_ENVIRONMENT` separa entornos (`production` por defecto) y `SENTRY_TRACES_SAMPLE_RATE` fija la fracción de trazas (`0.01`).
+
 ### Endpoints de servicios locales
 - **API REST:** `http://localhost:${API_PORT:-5000}`
 - **Healthcheck:** `http://localhost:${API_PORT:-5000}/health`

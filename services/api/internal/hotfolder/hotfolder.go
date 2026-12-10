@@ -7,11 +7,13 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"desd-api/internal/config"
 	"desd-api/internal/converter"
+	"desd-api/internal/errreport"
 	"desd-api/internal/export"
 	"desd-api/internal/ingest"
 	"desd-api/internal/queue"
@@ -41,7 +43,7 @@ type Store interface {
 	GetTaskStatusString(ctx context.Context, taskID string) (string, error)
 	AllocateUniqueTaskID(ctx context.Context, requested string) (string, error)
 	ResolveUserID(ctx context.Context, username string) (int, error)
-	CreateTask(ctx context.Context, taskID string, userID int, totalFiles int, modelsCSV string) (int, error)
+	CreateTask(ctx context.Context, taskID string, userID, empresaID int, totalFiles int, modelsCSV string) (int, error)
 	SetTaskStatus(ctx context.Context, resultID int, status string, totalFiles int) error
 	ingest.FileRegistry
 	FinalizeIngestion(ctx context.Context, resultID int, totalFiles int, expectedItems int) (string, error)
@@ -259,6 +261,17 @@ func ingestBatch(ctx context.Context, cfg config.Config, store Store, pub *queue
 		username = cfg.HotfolderUser
 	}
 
+	// 0 deja que CreateTask elija el proyecto según las membresías del usuario.
+	empresaID := cfg.HotfolderEmpresaID
+	if raw := strings.TrimSpace(tCfg["empresa_id"]); raw != "" {
+		id, err := strconv.Atoi(raw)
+		if err != nil || id <= 0 {
+			moveToFailed(failedRoot, loc.TriggerPath, fmt.Sprintf("invalid_empresa_%d", time.Now().Unix()), "empresa_id inválido")
+			return nil
+		}
+		empresaID = id
+	}
+
 	dupFlag := strings.ToLower(tCfg["duplicate"])
 	isDuplicate := (len(models) == 1 && (models[0] == "dude" || models[0] == "duplicate")) ||
 		dupFlag == "1" || dupFlag == "true" || dupFlag == "yes" || dupFlag == "si"
@@ -346,8 +359,10 @@ func ingestBatch(ctx context.Context, cfg config.Config, store Store, pub *queue
 	if isDuplicate {
 		modelsCSV = "dude"
 	}
-	resultID, err := store.CreateTask(ctx, taskID, userID, len(staged), modelsCSV)
+	resultID, err := store.CreateTask(ctx, taskID, userID, empresaID, len(staged), modelsCSV)
 	if err != nil {
+		fmt.Printf("[hotfolder] No se pudo crear la tarea %s: %v\n", taskID, err)
+		errreport.Capture(err, "stage", "hotfolder", "task_id", taskID)
 		return nil
 	}
 
@@ -442,6 +457,7 @@ func finalizeJob(ctx context.Context, cfg config.Config, store Store, job *activ
 			ok, err := export.ToFile(ctx, store, job.TaskID, fmtName, destCSV)
 			if err != nil {
 				fmt.Printf("[hotfolder] Error exportando CSV %s de '%s': %v\n", fmtName, job.TaskID, err)
+				errreport.Capture(err, "stage", "hotfolder_export", "task_id", job.TaskID)
 			} else if ok {
 				exported = append(exported, destCSV)
 			}

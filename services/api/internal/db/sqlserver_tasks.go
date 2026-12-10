@@ -22,7 +22,7 @@ func (s *SQLServerStore) AllocateUniqueTaskID(ctx context.Context, requested str
 	return allocateTaskID(ctx, requested, s.TaskExists)
 }
 
-func (s *SQLServerStore) CreateTask(ctx context.Context, taskID string, userID int, totalFiles int, modelsCSV string) (int, error) {
+func (s *SQLServerStore) CreateTask(ctx context.Context, taskID string, userID, empresaID int, totalFiles int, modelsCSV string) (int, error) {
 	now := time.Now().UTC()
 	tx, err := s.pool.BeginTx(ctx, nil)
 	if err != nil {
@@ -30,23 +30,28 @@ func (s *SQLServerStore) CreateTask(ctx context.Context, taskID string, userID i
 	}
 	defer tx.Rollback()
 
+	empresaID, err = s.resolveEmpresa(ctx, tx, userID, empresaID)
+	if err != nil {
+		return 0, err
+	}
+
 	var resultID int
 	err = tx.QueryRowContext(ctx, `
-		INSERT INTO dbo.result (collection_id, user_id, created_at, updated_at)
+		INSERT INTO dbo.result (collection_id, user_id, empresa_id, created_at, updated_at)
 		OUTPUT INSERTED.id
-		VALUES (@p1, @p2, @p3, @p3)
-	`, taskID, userID, now).Scan(&resultID)
+		VALUES (@p1, @p2, @p3, @p4, @p4)
+	`, taskID, userID, empresaID, now).Scan(&resultID)
 	if err != nil {
 		return 0, err
 	}
 
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO dbo.result_status (
-			result_id, status, total_files, total_files_processed,
+			result_id, empresa_id, status, total_files, total_files_processed,
 			total_items_expected, total_items_processed, models, last_updated
 		)
-		VALUES (@p1, 'UPLOADING', @p2, 0, NULL, 0, @p3, @p4)
-	`, resultID, totalFiles, modelsCSV, now)
+		VALUES (@p1, @p2, 'UPLOADING', @p3, 0, NULL, 0, @p4, @p5)
+	`, resultID, empresaID, totalFiles, modelsCSV, now)
 	if err != nil {
 		return 0, err
 	}

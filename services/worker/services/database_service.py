@@ -39,6 +39,7 @@ class DatabaseService:
                 required_tables.issubset(tables)
                 and required_status_cols.issubset(tables["result_status"].c.keys())
                 and "result_file_id" in tables["result_item"].c
+                and "empresa_id" in tables["result_item"].c
                 and "event_source" in tables["activity_event"].c
             ):
                 break
@@ -90,6 +91,14 @@ class DatabaseService:
             select(self.results_table.c.id).where(self.results_table.c.collection_id == task_id)
         )
 
+    def _get_result_keys(self, connection: Connection, task_id: str) -> tuple[int | None, int | None]:
+        """Devuelve (id, empresa_id) del resultado, o (None, None) si no existe."""
+        results = self.results_table.c
+        row = connection.execute(
+            select(results.id, results.empresa_id).where(results.collection_id == task_id)
+        ).first()
+        return (row[0], row[1]) if row else (None, None)
+
     def _get_file_pk(self, connection: Connection, result_pk: int, filename: str) -> int | None:
         """Resuelve el archivo por nombre para mensajes que no traen result_file_id."""
         files = self.result_file_table.c
@@ -130,10 +139,12 @@ class DatabaseService:
             return
 
         with self.engine.begin() as connection:
-            result_ids = {task_id: self._get_result_pk(connection, task_id) for task_id in task_agg}
+            result_keys = {task_id: self._get_result_keys(connection, task_id) for task_id in task_agg}
+            result_ids = {task_id: keys[0] for task_id, keys in result_keys.items()}
             file_ids: dict[tuple[int, str], int | None] = {}
             for row in all_rows:
-                result_pk = row["result_id"] = result_ids[row["task_id"]]
+                result_pk, row["empresa_id"] = result_keys[row["task_id"]]
+                row["result_id"] = result_pk
                 if result_pk is None:
                     row["result_file_id"] = None
                 elif row["result_file_id"] is None:

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -94,6 +95,15 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/admin/allowed_ips", s.requireAdmin(s.handleAdminIPCreate))
 	mux.HandleFunc("PUT /api/v1/admin/allowed_ips/{allowed_ip_id}", s.requireAdmin(s.handleAdminIPUpdate))
 	mux.HandleFunc("DELETE /api/v1/admin/allowed_ips/{allowed_ip_id}", s.requireAdmin(s.handleAdminIPDelete))
+
+	// Proyectos (empresas) y membresías
+	mux.HandleFunc("GET /api/v1/empresas", s.requireAuth(s.handleUserEmpresas))
+	mux.HandleFunc("GET /api/v1/admin/empresas", s.requireAdmin(s.handleAdminEmpresaList))
+	mux.HandleFunc("POST /api/v1/admin/empresas", s.requireAdmin(s.audit("empresa_created", s.handleAdminEmpresaCreate)))
+	mux.HandleFunc("PUT /api/v1/admin/empresas/{empresa_id}", s.requireAdmin(s.audit("empresa_updated", s.handleAdminEmpresaUpdate)))
+	mux.HandleFunc("GET /api/v1/admin/empresas/{empresa_id}/users", s.requireAdmin(s.handleAdminEmpresaMembers))
+	mux.HandleFunc("PUT /api/v1/admin/empresas/{empresa_id}/users/{user_id}", s.requireAdmin(s.audit("empresa_member_updated", s.handleAdminEmpresaMemberSet)))
+	mux.HandleFunc("DELETE /api/v1/admin/empresas/{empresa_id}/users/{user_id}", s.requireAdmin(s.audit("empresa_member_removed", s.handleAdminEmpresaMemberRemove)))
 
 	return s.withCORSAndIP(mux)
 }
@@ -333,6 +343,30 @@ func (s *Server) parseStreamingMultipart(r *http.Request) (map[string]string, []
 	return fields, inputs, uploadDir, nil
 }
 
+// createTask registra la tarea en el proyecto del campo empresa_id o, si no se
+// envía, en el que corresponde al usuario. Escribe la respuesta de error.
+func (s *Server) createTask(w http.ResponseWriter, r *http.Request, fields map[string]string, taskID string, totalFiles int, modelsCSV string) (int, bool) {
+	empresaID := 0
+	if raw := strings.TrimSpace(fields["empresa_id"]); raw != "" {
+		id, err := strconv.Atoi(raw)
+		if err != nil || id <= 0 {
+			writeJSONError(w, http.StatusBadRequest, "Invalid empresa_id")
+			return 0, false
+		}
+		empresaID = id
+	}
+	resultID, err := s.store.CreateTask(r.Context(), taskID, currentUser(r).ID, empresaID, totalFiles, modelsCSV)
+	if errors.Is(err, db.ErrEmpresaNotAllowed) {
+		writeJSONError(w, http.StatusForbidden, "Empresa not allowed")
+		return 0, false
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return 0, false
+	}
+	return resultID, true
+}
+
 func (s *Server) handleWorkerUpload(w http.ResponseWriter, r *http.Request) {
 	fields, inputs, uploadDir, err := s.parseStreamingMultipart(r)
 	if err != nil {
@@ -378,9 +412,8 @@ func (s *Server) handleWorkerUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	resultID, err := s.store.CreateTask(r.Context(), taskID, currentUser(r).ID, len(inputs), strings.Join(models, ","))
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+	resultID, ok := s.createTask(w, r, fields, taskID, len(inputs), strings.Join(models, ","))
+	if !ok {
 		return
 	}
 
@@ -429,9 +462,8 @@ func (s *Server) handleDuplicateUpload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	resultID, err := s.store.CreateTask(r.Context(), taskID, currentUser(r).ID, len(inputs), "dude")
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+	resultID, ok := s.createTask(w, r, fields, taskID, len(inputs), "dude")
+	if !ok {
 		return
 	}
 

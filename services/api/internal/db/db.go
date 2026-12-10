@@ -653,7 +653,9 @@ func (s *Store) AllocateUniqueTaskID(ctx context.Context, requested string) (str
 	return allocateTaskID(ctx, requested, s.TaskExists)
 }
 
-func (s *Store) CreateTask(ctx context.Context, taskID string, userID int, totalFiles int, modelsCSV string) (int, error) {
+// CreateTask registra una tarea en el proyecto empresaID; con empresaID <= 0 lo
+// resuelve a partir de las membresías del usuario.
+func (s *Store) CreateTask(ctx context.Context, taskID string, userID, empresaID int, totalFiles int, modelsCSV string) (int, error) {
 	now := time.Now().UTC()
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -661,23 +663,28 @@ func (s *Store) CreateTask(ctx context.Context, taskID string, userID int, total
 	}
 	defer tx.Rollback(ctx)
 
+	empresaID, err = s.resolveEmpresa(ctx, tx, userID, empresaID)
+	if err != nil {
+		return 0, err
+	}
+
 	var resultID int
 	err = tx.QueryRow(ctx, `
-		INSERT INTO result (collection_id, user_id, created_at, updated_at)
-		VALUES ($1, $2, $3, $3)
+		INSERT INTO result (collection_id, user_id, empresa_id, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $4)
 		RETURNING id
-	`, taskID, userID, now).Scan(&resultID)
+	`, taskID, userID, empresaID, now).Scan(&resultID)
 	if err != nil {
 		return 0, err
 	}
 
 	_, err = tx.Exec(ctx, `
 		INSERT INTO result_status (
-			result_id, status, total_files, total_files_processed,
+			result_id, empresa_id, status, total_files, total_files_processed,
 			total_items_expected, total_items_processed, models, last_updated
 		)
-		VALUES ($1, 'UPLOADING'::resultstatusenum, $2, 0, NULL, 0, $3, $4)
-	`, resultID, totalFiles, modelsCSV, now)
+		VALUES ($1, $2, 'UPLOADING'::resultstatusenum, $3, 0, NULL, 0, $4, $5)
+	`, resultID, empresaID, totalFiles, modelsCSV, now)
 	if err != nil {
 		return 0, err
 	}

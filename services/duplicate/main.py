@@ -3,6 +3,10 @@ import os
 import shutil
 from datetime import datetime
 from config import Config
+from error_reporting import capture, init_error_reporting
+
+init_error_reporting("duplicate")
+
 from services import *
 from services import find_duplicate_pages
 
@@ -51,6 +55,7 @@ def callback(ch, method, properties, body):
         ch.basic_ack(delivery_tag=method.delivery_tag)
     except Exception as exc:
         print(f"[duplicate] Error procesando task={task_id}: {exc}", flush=True)
+        capture(exc, stage='duplicate', task_id=task_id, filename=progress['filename'])
         try:
             database_service.update_result_status(task_id, status='FAILED', last_updated=datetime.now())
             database_service.record_failure(
@@ -62,6 +67,7 @@ def callback(ch, method, properties, body):
             )
         except Exception as db_exc:
             print(f"[duplicate] Error registrando el fallo de task={task_id}: {db_exc}", flush=True)
+            capture(db_exc, stage='duplicate_record_failure', task_id=task_id)
         ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
 
 

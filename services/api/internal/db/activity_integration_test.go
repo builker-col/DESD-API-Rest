@@ -11,7 +11,7 @@ import (
 type activityTestStore interface {
 	CreateUser(context.Context, string, string, string, bool) (*User, error)
 	DeleteUser(context.Context, int) (bool, error)
-	CreateTask(context.Context, string, int, int, string) (int, error)
+	CreateTask(context.Context, string, int, int, int, string) (int, error)
 	DeleteTask(context.Context, string) error
 	GetTaskByCollectionID(context.Context, string) (*Result, error)
 	TaskExists(context.Context, string) (bool, error)
@@ -54,7 +54,7 @@ func TestActivityPersistence(t *testing.T) {
 					return err
 				}
 				addLinked = func(result, file int, task, payload string) error {
-					_, err := s.pool.Exec(ctx, "INSERT INTO result_item (result_id, result_file_id, task_id, data) VALUES ($1, $2, $3, $4::jsonb)", result, file, task, payload)
+					_, err := s.pool.Exec(ctx, "INSERT INTO result_item (result_id, empresa_id, result_file_id, task_id, data) VALUES ($1, (SELECT empresa_id FROM result WHERE id = $1), $2, $3, $4::jsonb)", result, file, task, payload)
 					return err
 				}
 				prediction = func(result, file int) (string, error) {
@@ -93,7 +93,7 @@ func TestActivityPersistence(t *testing.T) {
 					return err
 				}
 				addLinked = func(result, file int, task, payload string) error {
-					_, err := s.pool.ExecContext(ctx, "INSERT INTO dbo.result_item (result_id, result_file_id, task_id, data) VALUES (@p1, @p2, @p3, @p4)", result, file, task, payload)
+					_, err := s.pool.ExecContext(ctx, "INSERT INTO dbo.result_item (result_id, empresa_id, result_file_id, task_id, data) VALUES (@p1, (SELECT empresa_id FROM dbo.result WHERE id = @p1), @p2, @p3, @p4)", result, file, task, payload)
 					return err
 				}
 				prediction = func(result, file int) (string, error) {
@@ -126,7 +126,7 @@ func TestActivityPersistence(t *testing.T) {
 				check(err)
 			}()
 
-			task, err := store.CreateTask(ctx, name, user.ID, 2, "rode")
+			task, err := store.CreateTask(ctx, name, user.ID, 0, 2, "rode")
 			check(err)
 			defer store.DeleteTask(ctx, name)
 			for _, file := range []ResultFile{{Filename: "primer.pdf", Pages: 2}, {Filename: "segundo.pdf", Pages: 3}} {
@@ -136,7 +136,7 @@ func TestActivityPersistence(t *testing.T) {
 			check(store.SetTaskStatus(ctx, task, "COMPLETED", 2))
 
 			legacy := name + "-legacy"
-			oldTask, err := store.CreateTask(ctx, legacy, user.ID, 1, "rode,cude")
+			oldTask, err := store.CreateTask(ctx, legacy, user.ID, 0, 1, "rode,cude")
 			check(err)
 			defer store.DeleteTask(ctx, legacy)
 			check(store.SetTaskStatus(ctx, oldTask, "FAILED", 1))

@@ -12,6 +12,10 @@ import queue
 import threading
 import time
 from config import Config
+from error_reporting import capture, init_error_reporting
+
+init_error_reporting("worker")
+
 from services import *
 from utils.preprocess_image import load_image
 
@@ -69,6 +73,7 @@ def _cleanup_file(file_path: str) -> None:
 def _record_failure(task: dict, stage: str, exc: Exception) -> None:
     """Cuenta la página como procesada y deja constancia del error."""
     models = task.get('models') or ([task['model_name']] if 'model_name' in task else [])
+    capture(exc, stage=stage, task_id=task.get('task_id'), filename=task.get('filename'), page=task.get('page'))
     try:
         database_service.record_failed_page(
             task_id=task.get('task_id', ''),
@@ -85,6 +90,7 @@ def _record_failure(task: dict, stage: str, exc: Exception) -> None:
         )
     except Exception as db_exc:
         print(f"[{stage}] Error actualizando contador tras fallo: {db_exc}", flush=True)
+        capture(db_exc, stage=f"{stage}_record_failure", task_id=task.get('task_id'))
 
 
 def _prefetch_loop() -> None:
@@ -175,6 +181,7 @@ def _db_writer_loop() -> None:
             )
         except Exception as exc:
             print(f"[db_writer] Error guardando lote en Postgres: {exc}", flush=True)
+            capture(exc, stage='db_writer', batch_size=len(batch))
             for delivery_tag, _task, _items in batch:
                 messaging_service.nack_threadsafe(delivery_tag, requeue=True)
         finally:

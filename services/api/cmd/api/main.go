@@ -12,6 +12,7 @@ import (
 
 	"desd-api/internal/config"
 	"desd-api/internal/db"
+	"desd-api/internal/errreport"
 	"desd-api/internal/hotfolder"
 	"desd-api/internal/httpapi"
 	"desd-api/internal/queue"
@@ -63,12 +64,16 @@ func main() {
 		os.Exit(runHealthcheck(cfg.ListenAddr))
 	}
 
+	errreport.Init("api")
+	defer errreport.Flush()
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	store, err := openStore(ctx, cfg)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[api] Error inicializando la base de datos: %v\n", err)
+		errreport.Fatal(err, "stage", "database")
 		os.Exit(1)
 	}
 	defer store.Close()
@@ -76,6 +81,7 @@ func main() {
 	pub, err := queue.NewPublisher(ctx, cfg.RabbitMQHost, cfg.RabbitMQUser, cfg.RabbitMQPass, cfg.DLXExchange)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[api] Error conectando a RabbitMQ: %v\n", err)
+		errreport.Fatal(err, "stage", "rabbitmq")
 		os.Exit(1)
 	}
 	defer pub.Close()
@@ -87,7 +93,7 @@ func main() {
 	srv := httpapi.NewServer(cfg, store, pub)
 	httpServer := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           srv.Routes(),
+		Handler:           errreport.Middleware(srv.Routes()),
 		ReadHeaderTimeout: 30 * time.Second,
 		WriteTimeout:      10 * time.Minute,
 		IdleTimeout:       2 * time.Minute,
@@ -98,6 +104,7 @@ func main() {
 			cfg.ListenAddr, cfg.Converter.MaxDim, cfg.DLXExchange)
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			fmt.Fprintf(os.Stderr, "[api] Error del servidor HTTP: %v\n", err)
+			errreport.Capture(err, "stage", "http_server")
 			stop()
 		}
 	}()

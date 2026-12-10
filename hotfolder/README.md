@@ -50,6 +50,8 @@ export=both
 # Opcionales: si se omiten, usa el nombre de la subcarpeta (o autogenera) y el usuario admin
 # task_id=lote_noviembre_01
 # user=admin
+# Proyecto (empresa.id); si se omite, usa HOTFOLDER_EMPRESA_ID o la empresa del usuario
+# empresa_id=3
 ```
 *(También acepta una sola línea simple con la lista de modelos, por ejemplo: `cude,rode,legibility,tilde,blanco`.)*
 
@@ -60,7 +62,8 @@ export=both
   "action": "delete",
   "export": "both",
   "task_id": "lote_noviembre_01",
-  "user": "admin"
+  "user": "admin",
+  "empresa_id": 3
 }
 ```
 

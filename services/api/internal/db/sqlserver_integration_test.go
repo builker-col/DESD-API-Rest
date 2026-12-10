@@ -57,7 +57,7 @@ func TestSQLServerPersistence(t *testing.T) {
 	}
 
 	taskID := "integration-" + suffix
-	resultID, err := store.CreateTask(ctx, taskID, user.ID, 1, "cude")
+	resultID, err := store.CreateTask(ctx, taskID, user.ID, 0, 1, "cude")
 	check(err)
 	defer store.DeleteTask(ctx, taskID)
 	_, err = store.InsertResultFile(ctx, resultID, taskID, ResultFile{Filename: "Álbum.pdf", Pages: 2, SizeBytes: 2048})
@@ -71,7 +71,8 @@ func TestSQLServerPersistence(t *testing.T) {
 	}
 	for _, item := range items {
 		_, err = store.pool.ExecContext(ctx, `
-			INSERT INTO dbo.result_item (result_id, task_id, data) VALUES (@p1, @p2, @p3)
+			INSERT INTO dbo.result_item (result_id, empresa_id, task_id, data)
+			VALUES (@p1, (SELECT empresa_id FROM dbo.result WHERE id = @p1), @p2, @p3)
 		`, resultID, taskID, item)
 		check(err)
 	}

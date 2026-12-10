@@ -37,6 +37,7 @@ class DatabaseService:
             if (
                 required_tables.issubset(tables)
                 and "result_file_id" in tables["result_item"].c
+                and "empresa_id" in tables["result_item"].c
                 and "event_source" in tables["activity_event"].c
             ):
                 break
@@ -116,13 +117,18 @@ class DatabaseService:
             for item in items
         ]
         with self.engine.begin() as connection:
-            result_id = connection.scalar(self._result_id(task_id))
+            results = self.results_table.c
+            keys = connection.execute(
+                select(results.id, results.empresa_id).where(results.collection_id == task_id)
+            ).first()
+            result_id, empresa_id = keys if keys else (None, None)
             file_ids: dict[str, int | None] = {}
             for row, item in zip(rows, items):
                 filename = item.get("filename", "")
                 if result_id is not None and filename not in file_ids:
                     file_ids[filename] = self._file_id(connection, result_id, filename)
                 row["result_id"] = result_id
+                row["empresa_id"] = empresa_id
                 row["result_file_id"] = file_ids.get(filename)
             # SQL Server rejects OUTPUT without INTO on tables with a trigger.
             connection.execute(insert(self.result_item_table).inline(), rows)

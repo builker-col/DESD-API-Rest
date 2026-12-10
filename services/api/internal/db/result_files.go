@@ -51,8 +51,9 @@ func (s *Store) InsertResultFile(ctx context.Context, resultID int, taskID strin
 	var id int
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO result_file (result_id, task_id, filename, file_path, source, pages, size_bytes, created_at,
-		                         file_format, dpi_x, dpi_y, has_ocr, compression)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		                         file_format, dpi_x, dpi_y, has_ocr, compression, empresa_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
+		        (SELECT empresa_id FROM result WHERE id = $1))
 		RETURNING id
 	`, resultFileArgs(resultID, taskID, f, time.Now())...).Scan(&id)
 	return id, err
@@ -62,9 +63,10 @@ func (s *SQLServerStore) InsertResultFile(ctx context.Context, resultID int, tas
 	var id int
 	err := s.pool.QueryRowContext(ctx, `
 		INSERT INTO dbo.result_file (result_id, task_id, filename, file_path, source, pages, size_bytes, created_at,
-		                             file_format, dpi_x, dpi_y, has_ocr, compression)
+		                             file_format, dpi_x, dpi_y, has_ocr, compression, empresa_id)
 		OUTPUT INSERTED.id
-		VALUES (@p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9, @p10, @p11, @p12, @p13)
+		SELECT @p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9, @p10, @p11, @p12, @p13, r.empresa_id
+		FROM dbo.result r WHERE r.id = @p1
 	`, resultFileArgs(resultID, taskID, f, time.Now().UTC())...).Scan(&id)
 	return id, err
 }

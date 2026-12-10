@@ -38,7 +38,7 @@ Todos los errores responden JSON consistente: `{ "message": "<descripción>" }`.
 | `204 No Content` | Recurso eliminado |
 | `400 Bad Request` | Parámetros inválidos o faltantes |
 | `401 Unauthorized` | Token ausente, expirado o credenciales inválidas |
-| `403 Forbidden` | IP no permitida o permisos de administrador requeridos |
+| `403 Forbidden` | IP no permitida, permisos de administrador requeridos o `empresa_id` no permitido |
 | `404 Not Found` | Recurso o `task_id` no encontrado |
 | `409 Conflict` | `task_id` ya existe |
 | `503 Service Unavailable` | Dependencia degradada en `/health` |
@@ -70,6 +70,9 @@ Todos los errores responden JSON consistente: `{ "message": "<descripción>" }`.
 | `POST` / `DELETE` | `/api/v1/admin/encargado/{encargado_id}/users/{user_id}` | JWT (`admin`) | Asigna o desasigna un usuario específico a un `encargado` |
 | `GET` / `DELETE` | `/api/v1/admin/task[/{task_id}]` | JWT (`admin`) | Administración global de tareas |
 | `GET` / `POST` / `PUT` / `DELETE` | `/api/v1/admin/allowed_ips[/{id}]` | JWT (`admin`) | Gestión de IPs y rangos CIDR permitidos |
+| `GET` | `/api/v1/empresas` | JWT | Lista los proyectos que el usuario puede indicar en `empresa_id` |
+| `GET` / `POST` / `PUT` | `/api/v1/admin/empresas[/{empresa_id}]` | JWT (`admin`) | Administración de proyectos (empresas) |
+| `GET` / `PUT` / `DELETE` | `/api/v1/admin/empresas/{empresa_id}/users[/{user_id}]` | JWT (`admin`) | Membresías de usuarios en un proyecto |
 
 ---
 
@@ -189,6 +192,8 @@ Los eventos con `event_source: "PROCESSING"` los escriben los workers (`page_fai
 | `excel_requested` | Solicitud del reporte Excel | Omitido |
 | `task_deleted` | Solicitud de eliminación de una tarea desde la ruta de usuario o de administración | ID de tarea |
 | `user_updated` / `user_role_changed` | Actualización por un administrador o cambio efectivo de rol | ID del usuario actualizado |
+| `empresa_created` / `empresa_updated` | Creación o actualización de un proyecto | ID del proyecto |
+| `empresa_member_updated` / `empresa_member_removed` | Alta, cambio o baja de una membresía | ID del usuario |
 
 Las operaciones protegidas se registran cuando llegan al controlador tras comprobar la autenticación y el rol de la ruta. El campo `http_status` permite distinguir el resultado de cada solicitud. La bitácora guarda el ID y nombre que tenía el autor al realizar la acción, incluso si luego cambia o se elimina su cuenta. Los eventos se registran desde que arranca la API con esta función. Las estadísticas pueden incluir lotes anteriores. Si falla la escritura de un evento, el error queda en el log de la API y se conserva la respuesta original.
 
@@ -225,6 +230,7 @@ Convierte documentos en paralelo directo a `/shared-data` (`tmpfs`) y publica en
   - `models` *(requerido)*: lista CSV de modelos válidos `{cude, rode, tilde, legibility, blanco}`.
   - `task_id` *(opcional)*: identificador único; si se omite se genera automáticamente.
   - `source_path` *(opcional)*: prefijo de ruta de origen para registrar en `result_file` y mostrar en el reporte Excel.
+  - `empresa_id` *(opcional)*: proyecto (`empresa.id`) del lote. El usuario debe tener una membresía activa en él (`empresa_usuario`), salvo que sea `admin`; si no, responde `403`. Si se omite, se usa la única membresía activa del usuario o, si tiene ninguna o varias, el proyecto `DEFAULT`.
 - **Respuesta `202 Accepted`:**
 ```json
 {
@@ -248,6 +254,7 @@ Convierte documentos PDF/TIFF y encola detección de páginas duplicadas (`queue
   - `files` *(requerido, repetible)*: documentos (`pdf`, `tif`, `tiff`) o un `.zip`.
   - `task_id` *(opcional)*: identificador único.
   - `source_path` *(opcional)*: prefijo de ruta de origen para el reporte Excel.
+  - `empresa_id` *(opcional)*: proyecto del lote, con las mismas reglas que en `POST /api/v1/worker`.
 - **Respuesta `202 Accepted`:** `{ "task_id": "..." }`
 
 ---
@@ -398,6 +405,14 @@ curl -H "Authorization: Bearer $ADMIN_TOKEN" \
   - `DELETE /api/v1/admin/encargado/{encargado_id}/users/{user_id}` — desasigna un usuario del encargado
 - **Tareas globales:** `GET /api/v1/admin/task` *(opcional `?user_id=&status=&order_type=&order_by=`)*, `GET /api/v1/admin/task/{task_id}`, `DELETE /api/v1/admin/task/{task_id}`
 - **Lista blanca de IPs:** `GET /api/v1/admin/allowed_ips`, `GET /api/v1/admin/allowed_ips/{id}`, `POST /api/v1/admin/allowed_ips`, `PUT /api/v1/admin/allowed_ips/{id}`, `DELETE /api/v1/admin/allowed_ips/{id}`
+- **Proyectos (empresas):** cada resultado pertenece a un proyecto (`empresa_id`). Los resultados anteriores a la migración están en el proyecto `DEFAULT`.
+  - `GET /api/v1/empresas` *(cualquier rol)* — proyectos activos que el usuario puede elegir al subir un lote: todos para `admin`, sus membresías activas para el resto. Respuesta: `[{ "id": 3, "codigo_visible": "ACME", "nombre": "Acme", "is_active": true }]`
+  - `GET /api/v1/admin/empresas` — todos los proyectos, incluidos los inactivos
+  - `POST /api/v1/admin/empresas` — body: `{ "codigo_visible": "ACME", "nombre": "Acme", "is_active": true }`. `409` si el código ya existe
+  - `PUT /api/v1/admin/empresas/{empresa_id}` — actualiza `codigo_visible`, `nombre` o `is_active` (solo los campos enviados)
+  - `GET /api/v1/admin/empresas/{empresa_id}/users` — membresías: `[{ "user_id": 2, "username": "ana", "role": "user", "is_active": true }]`
+  - `PUT /api/v1/admin/empresas/{empresa_id}/users/{user_id}` — crea o actualiza la membresía. Body opcional `{ "role": "...", "is_active": false }`; sin body la crea activa con rol `user` o conserva la existente. `404` si el proyecto o el usuario no existen
+  - `DELETE /api/v1/admin/empresas/{empresa_id}/users/{user_id}`
 
 ---
 

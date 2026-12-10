@@ -40,6 +40,9 @@ type Config struct {
 	HotfolderRoot    string
 	HotfolderPoll    time.Duration
 	HotfolderUser    string
+	// HotfolderEmpresaID es el proyecto de los lotes del hot-folder; 0 lo
+	// resuelve a partir de las membresías del usuario.
+	HotfolderEmpresaID int
 }
 
 func Load() Config {
@@ -82,10 +85,11 @@ func Load() Config {
 			FastPDFImages: parseBoolEnv("CONVERTER_FAST_PDFIMAGES", true),
 			PDFChunkSize:  parseIntEnv("CONVERTER_PDF_CHUNK_SIZE", 8),
 		},
-		HotfolderEnabled: parseBoolEnv("HOTFOLDER_ENABLED", true),
-		HotfolderRoot:    getEnv("HOTFOLDER_ROOT", "/hotfolder"),
-		HotfolderPoll:    time.Duration(pollSec * float64(time.Second)),
-		HotfolderUser:    getEnv("HOTFOLDER_DEFAULT_USER", "admin"),
+		HotfolderEnabled:   parseBoolEnv("HOTFOLDER_ENABLED", true),
+		HotfolderRoot:      getEnv("HOTFOLDER_ROOT", "/hotfolder"),
+		HotfolderPoll:      time.Duration(pollSec * float64(time.Second)),
+		HotfolderUser:      getEnv("HOTFOLDER_DEFAULT_USER", "admin"),
+		HotfolderEmpresaID: parseIntEnv("HOTFOLDER_EMPRESA_ID", 0),
 	}
 }
 

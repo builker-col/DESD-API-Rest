@@ -40,7 +40,7 @@ type Store interface {
 
 	TaskExists(ctx context.Context, taskID string) (bool, error)
 	AllocateUniqueTaskID(ctx context.Context, requested string) (string, error)
-	CreateTask(ctx context.Context, taskID string, userID int, totalFiles int, modelsCSV string) (int, error)
+	CreateTask(ctx context.Context, taskID string, userID, empresaID int, totalFiles int, modelsCSV string) (int, error)
 	FinalizeIngestion(ctx context.Context, resultID int, totalFiles int, expectedItems int) (string, error)
 	SetTaskStatus(ctx context.Context, resultID int, status string, totalFiles int) error
 	GetTaskByCollectionID(ctx context.Context, taskID string) (*db.Result, error)
@@ -48,5 +48,13 @@ type Store interface {
 	DeleteTask(ctx context.Context, taskID string) error
 	ingest.FileRegistry
 	ListResultFileMetadata(ctx context.Context, resultID int) ([]db.ResultFile, error)
+
+	ListUserEmpresas(ctx context.Context, userID int) ([]db.Empresa, error)
+	ListEmpresas(ctx context.Context) ([]db.Empresa, error)
+	CreateEmpresa(ctx context.Context, codigo, nombre string, isActive bool) (*db.Empresa, error)
+	UpdateEmpresa(ctx context.Context, id int, codigo, nombre *string, isActive *bool) (*db.Empresa, error)
+	ListEmpresaMembers(ctx context.Context, empresaID int) ([]db.EmpresaMember, error)
+	SetEmpresaMember(ctx context.Context, empresaID, userID int, role string, isActive *bool) (*db.EmpresaMember, error)
+	RemoveEmpresaMember(ctx context.Context, empresaID, userID int) (bool, error)
 	ListFileReportRows(ctx context.Context, allowedUserIDs []int, statusFilter string, fromTime, toTime *time.Time) ([]db.FileReportRow, error)
 }
