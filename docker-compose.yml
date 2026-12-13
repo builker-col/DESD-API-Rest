@@ -132,4 +132,4 @@ volumes:
     driver_opts:
       type: tmpfs
       device: tmpfs
-      o: "size=2g,mode=1777"
+      o: "size=${SHARED_DATA_TMPFS_SIZE:-8g},mode=1777"

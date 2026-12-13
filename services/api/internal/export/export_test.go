@@ -13,59 +13,91 @@ import (
 )
 
 type csvTestStore struct {
-	items []string
-	keys  []string
+	kind       string
+	pages      []db.ResultPageExport
+	duplicates []db.ResultDuplicateExport
 }
 
-func (s csvTestStore) HasResultItems(context.Context, string) (bool, error) {
-	return len(s.items) > 0, nil
+func (s csvTestStore) DetectExportKind(context.Context, string) (string, error) {
+	return s.kind, nil
 }
 
-func (s csvTestStore) FirstResultItem(context.Context, string) ([]byte, error) {
-	return []byte(s.items[0]), nil
-}
-
-func (s csvTestStore) ResultItemKeys(context.Context, string) ([]string, error) {
-	return s.keys, nil
-}
-
-func (s csvTestStore) ForEachResultItem(_ context.Context, _ string, visit func([]byte) error) error {
-	for _, item := range s.items {
-		if err := visit([]byte(item)); err != nil {
+func (s csvTestStore) ForEachResultPage(_ context.Context, _ string, visit func(db.ResultPageExport) error) error {
+	for _, p := range s.pages {
+		if err := visit(p); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+func (s csvTestStore) ForEachResultDuplicate(_ context.Context, _ string, visit func(db.ResultDuplicateExport) error) error {
+	for _, d := range s.duplicates {
+		if err := visit(d); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func floatPtr(v float64) *float64 { return &v }
+func intPtr(v int) *int           { return &v }
+
 func TestResultsCSVFilePath(t *testing.T) {
 	const task = "lote"
 	const path = "/documentos/a,b.pdf"
-	worker := csvTestStore{items: []string{
-		`{"task_id":"lote","nombre_archivo":"anterior.pdf","pagina":1,"nombre_clase":"rotado","confianza":"79%"}`,
-		`{"task_id":"lote","nombre_archivo":"a,b.pdf","pagina":2,"nombre_clase":"rotado","confianza":"96%","file_path":"/documentos/a,b.pdf"}`,
-	}}
-	duplicate := csvTestStore{
-		items: []string{`{"task_id":"lote","filename":"a,b.pdf","message":"Sin duplicados","file_path":"/documentos/a,b.pdf"}`},
-		keys:  []string{"task_id", "filename", "message", "file_path"},
+	worker := csvTestStore{
+		kind: db.ExportKindWorker,
+		pages: []db.ResultPageExport{
+			{
+				TaskID:           task,
+				Filename:         "anterior.pdf",
+				Pagina:           1,
+				EsRotado:         true,
+				ConfRotacion:     floatPtr(79),
+				TiempoInferencia: floatPtr(0.12),
+			},
+			{
+				TaskID:           task,
+				Filename:         "a,b.pdf",
+				FilePath:         path,
+				Pagina:           2,
+				EsRotado:         true,
+				ConfRotacion:     floatPtr(96),
+				EsBlanco:         true,
+				ConfBlanco:       floatPtr(65.5),
+				TiempoInferencia: floatPtr(0.35),
+			},
+		},
 	}
+	duplicate := csvTestStore{
+		kind: db.ExportKindDuplicate,
+		duplicates: []db.ResultDuplicateExport{
+			{TaskID: task, Filename: "a,b.pdf", FilePath: path},
+			{TaskID: task, Filename: "c.pdf", FilePath: "/documentos/c.pdf", Pagina1: intPtr(1), Pagina2: intPtr(4), Similitud: floatPtr(0.98765)},
+		},
+	}
+
 	for _, tc := range []struct {
 		name, format string
 		store        csvTestStore
 		want         [][]string
 	}{
 		{"worker", "normal", worker, [][]string{
-			{"task_id", "nombre_archivo", "pagina", "confianza", "nombre_clase", "file_path"},
-			{task, "anterior.pdf", "1", "79%", "rotado", ""},
-			{task, "a,b.pdf", "2", "96%", "rotado", path},
+			{"task_id", "nombre_archivo", "pagina", "confianza", "nombre_clase", "modelo", "tiempo_inferencia", "file_path"},
+			{task, "anterior.pdf", "1", "79.00%", "rotado", "rode", "0.12", ""},
+			{task, "a,b.pdf", "2", "96.00%", "rotado", "rode", "0.35", path},
+			{task, "a,b.pdf", "2", "65.50%", "en blanco", "blanco", "0.35", path},
 		}},
 		{"no_tecnico", "no_tecnico", worker, [][]string{
 			{"task_id", "nombre_archivo", "pagina", "nombre_clase", "confianza", "file_path"},
 			{task, "a,b.pdf", "2", "rotado", "muy probable", path},
+			{task, "a,b.pdf", "2", "en blanco", "quizás con error", path},
 		}},
 		{"duplicate", "normal", duplicate, [][]string{
-			{"task_id", "filename", "message", "file_path"},
-			{task, "a,b.pdf", "Sin duplicados", path},
+			{"task_id", "filename", "pagina1", "pagina2", "similitud", "message", "file_path"},
+			{task, "a,b.pdf", "", "", "", noDuplicatesMessage, path},
+			{task, "c.pdf", "1", "4", "0.98765", "", "/documentos/c.pdf"},
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

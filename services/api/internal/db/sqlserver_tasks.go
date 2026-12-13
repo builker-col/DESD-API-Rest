@@ -193,11 +193,13 @@ func (s *SQLServerStore) UpdateResultFilesDir(ctx context.Context, taskID, dirPa
 		return nil
 	}
 	dirPath = strings.TrimRight(dirPath, "/\\")
+	carpeta := ExtractCarpeta(dirPath + "/_")
 	_, err := s.pool.ExecContext(ctx, `
 		UPDATE dbo.result_file
-		SET file_path = CONCAT(@p1, N'/', filename)
+		SET file_path = CONCAT(@p1, N'/', filename),
+		    carpeta = COALESCE(carpeta, @p3)
 		WHERE task_id = @p2
-	`, dirPath, taskID)
+	`, dirPath, taskID, carpeta)
 	return err
 }
 

@@ -45,45 +45,35 @@ func (s *SQLServerStore) ListFileReportRows(
 			LEFT JOIN dbo.result_status rs ON rs.result_id = r.id
 			` + whereClause + `
 		),
-		item_alerts AS (
-			SELECT ri.task_id, item.fname,
-			       COUNT(CASE WHEN (
-			         item.class IN ('inclinado', 'rotado', 'con corte de informacion', 'no legible')
-			         AND item.confidence >= 80.0
-			       ) OR item.class IN ('en blanco', 'dudosa')
-			         OR duplicate.found = 1 THEN 1 END) AS alerts_count,
-			       COUNT(DISTINCT item.page) AS distinct_pages
-			FROM dbo.result_item ri
-			JOIN filtered_tasks ft ON ft.task_id = ri.task_id
-			CROSS APPLY (VALUES (
-			    LOWER(COALESCE(JSON_VALUE(ri.data, '$.nombre_archivo'), JSON_VALUE(ri.data, '$.filename'), N''))
-			        COLLATE Latin1_General_100_BIN2,
-			    JSON_VALUE(ri.data, '$.nombre_clase') COLLATE Latin1_General_100_BIN2,
-			    JSON_VALUE(ri.data, '$.pagina') COLLATE Latin1_General_100_BIN2,
-			    dbo.desd_report_confidence(JSON_VALUE(ri.data, '$.confianza'))
-			)) item(fname, class, page, confidence)
-			OUTER APPLY (
-			    SELECT TOP (1) 1 AS found
-			    FROM OPENJSON(ri.data)
-			    WHERE [key] = N'similitud'
-			) duplicate
-			GROUP BY ri.task_id, item.fname
+		page_alerts AS (
+			SELECT rp.result_file_id,
+			       SUM(
+			           (CASE WHEN rp.es_rotado = 1 AND rp.conf_rotacion >= 80.0 THEN 1 ELSE 0 END) +
+			           (CASE WHEN rp.es_inclinado = 1 AND rp.conf_inclinacion >= 80.0 THEN 1 ELSE 0 END) +
+			           (CASE WHEN rp.tiene_corte = 1 AND rp.conf_corte >= 80.0 THEN 1 ELSE 0 END) +
+			           (CASE WHEN rp.es_ilegible = 1 AND rp.conf_legibilidad >= 80.0 THEN 1 ELSE 0 END) +
+			           (CASE WHEN rp.es_blanco = 1 OR rp.es_blanco_dudoso = 1 THEN 1 ELSE 0 END)
+			       ) AS alerts_count
+			FROM dbo.result_page rp
+			JOIN dbo.result_file rf ON rf.id = rp.result_file_id
+			JOIN filtered_tasks ft ON ft.result_id = rf.result_id
+			GROUP BY rp.result_file_id
+		),
+		dup_alerts AS (
+			SELECT rd.result_file_id, COUNT(*) AS alerts_count
+			FROM dbo.result_duplicate rd
+			JOIN dbo.result_file rf ON rf.id = rd.result_file_id
+			JOIN filtered_tasks ft ON ft.result_id = rf.result_id
+			GROUP BY rd.result_file_id
 		)
 		SELECT ft.user_id, ft.username, ft.user_role, ft.task_id, rf.filename, rf.file_path,
 		       rf.source, ft.models, ft.status, rf.pages, rf.size_bytes,
-		       COALESCE(ia.alerts_count, 0) AS alerts_count, rf.created_at AS processed_at
+		       COALESCE(pa.alerts_count, 0) + COALESCE(da.alerts_count, 0) AS alerts_count,
+		       rf.created_at AS processed_at
 		FROM filtered_tasks ft
 		JOIN dbo.result_file rf ON rf.result_id = ft.result_id
-		LEFT JOIN item_alerts ia ON ia.task_id = ft.task_id AND ia.fname = LOWER(rf.filename)
-
-		UNION ALL
-
-		SELECT ft.user_id, ft.username, ft.user_role, ft.task_id, COALESCE(NULLIF(ia.fname, ''), ft.task_id),
-		       '', 'api', ft.models, ft.status, COALESCE(ia.distinct_pages, 0), CAST(0 AS bigint),
-		       COALESCE(ia.alerts_count, 0), ft.task_created_at
-		FROM filtered_tasks ft
-		LEFT JOIN item_alerts ia ON ia.task_id = ft.task_id
-		WHERE NOT EXISTS (SELECT 1 FROM dbo.result_file rf WHERE rf.result_id = ft.result_id)
+		LEFT JOIN page_alerts pa ON pa.result_file_id = rf.id
+		LEFT JOIN dup_alerts da ON da.result_file_id = rf.id
 		ORDER BY processed_at DESC, task_id ASC, filename ASC
 	`
 

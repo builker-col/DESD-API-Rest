@@ -35,11 +35,12 @@ type DuplicateTaskMessage struct {
 }
 
 type StagedInput struct {
-	Index      int
-	Path       string
-	Filename   string
-	SourcePath string
-	SizeBytes  int64
+	Index             int
+	Path              string
+	Filename          string
+	SourcePath        string
+	SizeBytes         int64
+	RemoveAfterIngest bool
 }
 
 // FileRegistry persiste los archivos de un lote.
@@ -141,6 +142,9 @@ func FilesStreaming(
 			defer wg.Done()
 			for in := range jobsCh {
 				vc, pages, err := ingestSingle(ctx, cfg, pub, batch, taskSharedDir, models, isDuplicate, in)
+				if in.RemoveAfterIngest && in.Path != "" {
+					_ = os.Remove(in.Path)
+				}
 				if err != nil {
 					if onFileError != nil {
 						onFileError(in, err)

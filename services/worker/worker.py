@@ -120,19 +120,16 @@ def _inference_loop() -> None:
         delivery_tag, task, valid_models, blobs_by_size = ready_queue.get()
         try:
             inferences = inference_service.infer_prepared(valid_models, blobs_by_size)
-            items = []
+            predictions = []
             for model_name, raw_results, inference_time in inferences:
                 confidence, class_name = postprocess(model_name, raw_results)
-                items.append({
-                    'task_id': task['task_id'],
-                    'nombre_archivo': task['filename'],
-                    'pagina': task['page'],
-                    'confianza': f"{confidence * 100:.2f}%",
-                    'nombre_clase': class_name,
+                predictions.append({
                     'modelo': model_name,
-                    'tiempo_inferencia': inference_time,
+                    'nombre_clase': class_name,
+                    'confianza_pct': round(max(0.0, min(100.0, float(confidence) * 100.0)), 2),
+                    'tiempo_inferencia': max(0.0, float(inference_time)),
                 })
-            db_queue.put((delivery_tag, task, items))
+            db_queue.put((delivery_tag, task, predictions))
         except Exception as exc:
             print(f"[inference] Error en {task.get('file_path')}: {exc}", flush=True)
             _cleanup_file(task['file_path'])
@@ -163,26 +160,27 @@ def _db_writer_loop() -> None:
             {
                 'task_id': task['task_id'],
                 'result_file_id': task.get('result_file_id'),
-                'items': items,
+                'page': task['page'],
+                'predictions': predictions,
                 'current_file': task['filename'],
                 'file_index': task['file_index'],
             }
-            for (_tag, task, items) in batch
+            for (_tag, task, predictions) in batch
         ]
 
         try:
             database_service.flush_page_batch(records)
-            for delivery_tag, task, _items in batch:
+            for delivery_tag, task, _predictions in batch:
                 _cleanup_file(task['file_path'])
                 messaging_service.ack_threadsafe(delivery_tag)
             print(
-                f"[db_writer] Flushed batch of {len(batch)} page(s) ({sum(len(r['items']) for r in records)} rows)",
+                f"[db_writer] Flushed batch of {len(batch)} page(s) ({sum(len(r['predictions']) for r in records)} model predictions)",
                 flush=True,
             )
         except Exception as exc:
-            print(f"[db_writer] Error guardando lote en Postgres: {exc}", flush=True)
+            print(f"[db_writer] Error guardando lote en BD: {exc}", flush=True)
             capture(exc, stage='db_writer', batch_size=len(batch))
-            for delivery_tag, _task, _items in batch:
+            for delivery_tag, _task, _predictions in batch:
                 messaging_service.nack_threadsafe(delivery_tag, requeue=True)
         finally:
             for _ in batch:

@@ -6,12 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"desd-api/internal/config"
@@ -269,17 +272,90 @@ func (s *Server) handleUserDelete(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+type multipartUploadError struct {
+	stage   string
+	storage bool
+	err     error
+}
+
+func (e *multipartUploadError) Error() string { return e.err.Error() }
+func (e *multipartUploadError) Unwrap() error { return e.err }
+
+// trackingWriter distingue errores de escritura en almacenamiento local de
+// errores al leer el cuerpo multipart enviado por el cliente.
+type trackingWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (tw *trackingWriter) Write(p []byte) (int, error) {
+	n, err := tw.w.Write(p)
+	if err != nil && tw.err == nil {
+		tw.err = err
+	}
+	return n, err
+}
+
+func isNoSpaceError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ENOSPC) {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "no space left on device")
+}
+
+func classifyMultipartError(err error) (int, string) {
+	if isNoSpaceError(err) {
+		return http.StatusInsufficientStorage, "Temporary upload storage is full; please retry"
+	}
+	var uploadErr *multipartUploadError
+	if errors.As(err, &uploadErr) && uploadErr.storage {
+		return http.StatusInternalServerError, "Failed to store uploaded files"
+	}
+	return http.StatusBadRequest, "Invalid multipart upload"
+}
+
+func (s *Server) writeMultipartUploadError(w http.ResponseWriter, r *http.Request, fields map[string]string, err error) {
+	taskID := strings.TrimSpace(fields["task_id"])
+	if taskID != "" {
+		activityTarget(r, taskID)
+	}
+	status, msg := classifyMultipartError(err)
+	stage := "unknown"
+	var uploadErr *multipartUploadError
+	if errors.As(err, &uploadErr) {
+		stage = uploadErr.stage
+	}
+	actor := ""
+	if user := currentUser(r); user != nil {
+		actor = user.Username
+	}
+	slog.Error("fallo al recibir subida multipart",
+		"path", r.URL.Path,
+		"status", status,
+		"stage", stage,
+		"actor", actor,
+		"task_id", taskID,
+		"content_length", r.ContentLength,
+		"remote_addr", extractClientIP(r),
+		"error", err,
+	)
+	writeJSONError(w, status, msg)
+}
+
 func (s *Server) parseStreamingMultipart(r *http.Request) (map[string]string, []ingest.StagedInput, string, error) {
+	fields := make(map[string]string)
 	reader, err := r.MultipartReader()
 	if err != nil {
-		return nil, nil, "", err
+		return fields, nil, "", &multipartUploadError{stage: "header", err: err}
 	}
 	uploadDir, err := os.MkdirTemp(s.cfg.SharedDataDir, "__upload_*")
 	if err != nil {
-		return nil, nil, "", err
+		return fields, nil, "", &multipartUploadError{stage: "mkdir_temp", storage: true, err: err}
 	}
 
-	fields := make(map[string]string)
 	var inputs []ingest.StagedInput
 	idx := 0
 
@@ -290,15 +366,19 @@ func (s *Server) parseStreamingMultipart(r *http.Request) (map[string]string, []
 		}
 		if err != nil {
 			_ = os.RemoveAll(uploadDir)
-			return nil, nil, "", err
+			return fields, nil, "", &multipartUploadError{stage: "next_part", err: err}
 		}
 
 		formName := part.FormName()
 		fileName := part.FileName()
 		if fileName == "" {
-			valBytes, _ := io.ReadAll(io.LimitReader(part, 64*1024))
-			fields[formName] = strings.TrimSpace(string(valBytes))
+			valBytes, readErr := io.ReadAll(io.LimitReader(part, 64*1024))
 			_ = part.Close()
+			if readErr != nil {
+				_ = os.RemoveAll(uploadDir)
+				return fields, nil, "", &multipartUploadError{stage: "read_field", err: readErr}
+			}
+			fields[formName] = strings.TrimSpace(string(valBytes))
 			continue
 		}
 
@@ -311,24 +391,44 @@ func (s *Server) parseStreamingMultipart(r *http.Request) (map[string]string, []
 			if createErr != nil {
 				_ = part.Close()
 				_ = os.RemoveAll(uploadDir)
-				return nil, nil, "", createErr
+				return fields, nil, "", &multipartUploadError{stage: "create_file", storage: true, err: createErr}
 			}
-			written, cpErr := io.Copy(outF, part)
-			_ = outF.Close()
+			tw := &trackingWriter{w: outF}
+			written, cpErr := io.Copy(tw, part)
+			closeErr := outF.Close()
 			_ = part.Close()
 			if cpErr != nil {
 				_ = os.RemoveAll(uploadDir)
-				return nil, nil, "", cpErr
+				if tw.err != nil {
+					return fields, nil, "", &multipartUploadError{stage: "write_file", storage: true, err: tw.err}
+				}
+				return fields, nil, "", &multipartUploadError{stage: "read_file", err: cpErr}
+			}
+			if closeErr != nil {
+				_ = os.RemoveAll(uploadDir)
+				return fields, nil, "", &multipartUploadError{stage: "close_file", storage: true, err: closeErr}
 			}
 			inputs = append(inputs, ingest.StagedInput{
-				Index:      idx,
-				Path:       dstPath,
-				Filename:   cleanName,
-				SourcePath: rawPath,
-				SizeBytes:  written,
+				Index:             idx,
+				Path:              dstPath,
+				Filename:          cleanName,
+				SourcePath:        rawPath,
+				SizeBytes:         written,
+				RemoveAfterIngest: true,
 			})
 		} else {
 			_ = part.Close()
+		}
+	}
+
+	if rawPaths := strings.TrimSpace(fields["file_paths"]); rawPaths != "" {
+		var paths []string
+		if err := json.Unmarshal([]byte(rawPaths), &paths); err == nil && len(paths) == len(inputs) {
+			for i := range inputs {
+				if p := strings.TrimSpace(paths[i]); p != "" {
+					inputs[i].SourcePath = p
+				}
+			}
 		}
 	}
 
@@ -370,7 +470,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request, fields map[s
 func (s *Server) handleWorkerUpload(w http.ResponseWriter, r *http.Request) {
 	fields, inputs, uploadDir, err := s.parseStreamingMultipart(r)
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, "Invalid multipart upload")
+		s.writeMultipartUploadError(w, r, fields, err)
 		return
 	}
 	defer os.RemoveAll(uploadDir)
@@ -418,10 +518,21 @@ func (s *Server) handleWorkerUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	activityTarget(r, taskID)
+	var storageFull atomic.Bool
+	onFileError := func(in ingest.StagedInput, fileErr error) {
+		if isNoSpaceError(fileErr) {
+			storageFull.Store(true)
+		}
+		slog.Error("error ingiriendo archivo", "task_id", taskID, "filename", in.Filename, "error", fileErr)
+	}
 	validFiles, totalPages := ingest.FilesStreaming(r.Context(), s.cfg, s.pub,
-		ingest.Batch{ResultID: resultID, TaskID: taskID, Source: "api", Files: s.store}, models, false, inputs, nil)
+		ingest.Batch{ResultID: resultID, TaskID: taskID, Source: "api", Files: s.store}, models, false, inputs, onFileError)
 	if validFiles == 0 || totalPages == 0 {
 		_ = s.store.SetTaskStatus(r.Context(), resultID, "FAILED", 0)
+		if storageFull.Load() {
+			writeJSONError(w, http.StatusInsufficientStorage, "Temporary upload storage is full; please retry")
+			return
+		}
 		writeJSONError(w, http.StatusBadRequest, "No valid pages could be extracted")
 		return
 	}
@@ -437,7 +548,7 @@ func (s *Server) handleWorkerUpload(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDuplicateUpload(w http.ResponseWriter, r *http.Request) {
 	fields, inputs, uploadDir, err := s.parseStreamingMultipart(r)
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, "Invalid multipart upload")
+		s.writeMultipartUploadError(w, r, fields, err)
 		return
 	}
 	defer os.RemoveAll(uploadDir)
@@ -468,10 +579,21 @@ func (s *Server) handleDuplicateUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	activityTarget(r, taskID)
+	var storageFull atomic.Bool
+	onFileError := func(in ingest.StagedInput, fileErr error) {
+		if isNoSpaceError(fileErr) {
+			storageFull.Store(true)
+		}
+		slog.Error("error ingiriendo archivo para duplicados", "task_id", taskID, "filename", in.Filename, "error", fileErr)
+	}
 	validFiles, _ := ingest.FilesStreaming(r.Context(), s.cfg, s.pub,
-		ingest.Batch{ResultID: resultID, TaskID: taskID, Source: "api", Files: s.store}, []string{"dude"}, true, inputs, nil)
+		ingest.Batch{ResultID: resultID, TaskID: taskID, Source: "api", Files: s.store}, []string{"dude"}, true, inputs, onFileError)
 	if validFiles == 0 {
 		_ = s.store.SetTaskStatus(r.Context(), resultID, "FAILED", 0)
+		if storageFull.Load() {
+			writeJSONError(w, http.StatusInsufficientStorage, "Temporary upload storage is full; please retry")
+			return
+		}
 		writeJSONError(w, http.StatusBadRequest, "No valid PDF/TIFF documents provided")
 		return
 	}

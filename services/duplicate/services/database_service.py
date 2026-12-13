@@ -1,16 +1,27 @@
-import json
 import time
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import MetaData, create_engine, insert, select, update
+from sqlalchemy import MetaData, create_engine, insert, select, text, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import make_url
 
 from config import Config
+from services.duplicate_rows import normalize_duplicate_pairs
+
+
+_SQLSERVER_UPSERT_DUPLICATE = text("""
+    IF NOT EXISTS (
+        SELECT 1 FROM dbo.result_duplicate WITH (UPDLOCK, HOLDLOCK)
+        WHERE result_file_id = :result_file_id AND pagina1 = :pagina1 AND pagina2 = :pagina2
+    )
+        INSERT INTO dbo.result_duplicate (result_file_id, pagina1, pagina2, similitud)
+        VALUES (:result_file_id, :pagina1, :pagina2, :similitud);
+""")
 
 
 class DatabaseService:
-    """Persiste los resultados y estados de la detección de duplicados."""
+    """Persiste los hallazgos en result_duplicate y marca result_file.dup_revisado."""
 
     def __init__(self) -> None:
         self.sqlserver = Config.DB_ENGINE == "sqlserver"
@@ -26,7 +37,8 @@ class DatabaseService:
             raise ValueError(f"DB_ENGINE no válido: {Config.DB_ENGINE}")
 
         schema = "dbo" if self.sqlserver else None
-        required_tables = {"result", "result_status", "result_item", "result_file", "activity_event", "user"}
+        required_tables = {"result", "result_status", "result_duplicate", "result_file", "activity_event", "user"}
+        required_dup_cols = {"result_file_id", "pagina1", "pagina2", "similitud"}
         for attempt in range(1, 31):
             metadata = MetaData()
             metadata.reflect(
@@ -36,8 +48,8 @@ class DatabaseService:
             tables = {table.name: table for table in metadata.tables.values()}
             if (
                 required_tables.issubset(tables)
-                and "result_file_id" in tables["result_item"].c
-                and "empresa_id" in tables["result_item"].c
+                and required_dup_cols.issubset(tables["result_duplicate"].c.keys())
+                and "dup_revisado" in tables["result_file"].c
                 and "event_source" in tables["activity_event"].c
             ):
                 break
@@ -48,7 +60,7 @@ class DatabaseService:
 
         self.results_table = tables["result"]
         self.result_status_table = tables["result_status"]
-        self.result_item_table = tables["result_item"]
+        self.result_duplicate_table = tables["result_duplicate"]
         self.result_file_table = tables["result_file"]
         self.activity_table = tables["activity_event"]
         self.user_table = tables["user"]
@@ -98,40 +110,35 @@ class DatabaseService:
                 error_code=error_code[:64] or None,
             ))
 
-    def save_result_item(self, task_id: Any, data: dict[str, Any]) -> None:
-        self.save_result_items(task_id, [data])
-
-    def save_result_items(self, task_id: Any, items: list[dict[str, Any]]) -> None:
-        """Inserta los hallazgos de un archivo en una sola transacción."""
-        if not items:
-            return
-
-        task_id = str(task_id)
-        now = datetime.now(timezone.utc).replace(tzinfo=None) if self.sqlserver else datetime.now()
-        rows = [
-            {
-                "task_id": task_id,
-                "data": json.dumps(item, ensure_ascii=False, allow_nan=False) if self.sqlserver else item,
-                "created_at": now,
-            }
-            for item in items
-        ]
+    def save_file_duplicates(self, task_id: Any, filename: str, pairs: list[dict[str, Any]]) -> None:
+        """Guarda los pares duplicados de un archivo y marca dup_revisado = 1 en una transacción."""
+        task_id_str = str(task_id)
         with self.engine.begin() as connection:
-            results = self.results_table.c
-            keys = connection.execute(
-                select(results.id, results.empresa_id).where(results.collection_id == task_id)
-            ).first()
-            result_id, empresa_id = keys if keys else (None, None)
-            file_ids: dict[str, int | None] = {}
-            for row, item in zip(rows, items):
-                filename = item.get("filename", "")
-                if result_id is not None and filename not in file_ids:
-                    file_ids[filename] = self._file_id(connection, result_id, filename)
-                row["result_id"] = result_id
-                row["empresa_id"] = empresa_id
-                row["result_file_id"] = file_ids.get(filename)
-            # SQL Server rejects OUTPUT without INTO on tables with a trigger.
-            connection.execute(insert(self.result_item_table).inline(), rows)
+            result_id = connection.scalar(self._result_id(task_id_str))
+            if result_id is None:
+                print(f"[DatabaseService] No se encontró result con collection_id={task_id_str} al guardar duplicados.")
+                return
+            file_id = self._file_id(connection, result_id, filename)
+            if file_id is None:
+                print(f"[DatabaseService] No se encontró result_file para task={task_id_str} filename={filename}.")
+                return
+
+            rows = normalize_duplicate_pairs(file_id, pairs)
+            if rows:
+                if self.sqlserver:
+                    for row in rows:
+                        connection.execute(_SQLSERVER_UPSERT_DUPLICATE, row)
+                else:
+                    stmt = pg_insert(self.result_duplicate_table).values(rows).on_conflict_do_nothing(
+                        index_elements=["result_file_id", "pagina1", "pagina2"]
+                    )
+                    connection.execute(stmt)
+
+            connection.execute(
+                update(self.result_file_table)
+                .where(self.result_file_table.c.id == file_id)
+                .values(dup_revisado=True)
+            )
 
     def update_result_status(self, result_id: Any, **kwargs: Any) -> None:
         """Actualiza campos de result_status a partir del identificador de la tarea."""

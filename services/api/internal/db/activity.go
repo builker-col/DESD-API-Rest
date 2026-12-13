@@ -152,8 +152,8 @@ func scanActivity(rows activityRows) ([]ActivityEvent, error) {
 	return events, rows.Err()
 }
 
-// Only tasks without registered files use legacy result items. Multiple
-// predictions for the same page contribute one page to the totals.
+// ProcessingStatistics agrega los totales diarios por usuario a partir de
+// result_file, con respaldo en result_status.total_files_processed.
 const processingQuery = `
 	WITH filtered_tasks AS (
 		SELECT r.id, r.collection_id, r.user_id, u.username,
@@ -169,28 +169,15 @@ const processingQuery = `
 		SELECT rf.result_id, SUM(CAST(1 AS bigint)) AS files, SUM(CAST(rf.pages AS bigint)) AS pages
 		FROM {db}result_file rf JOIN filtered_tasks ft ON ft.id = rf.result_id
 		GROUP BY rf.result_id
-	),
-	legacy_by_file AS (
-		SELECT ft.id, {filename} AS filename,
-		       COUNT(DISTINCT {page}) AS pages
-		FROM filtered_tasks ft JOIN {db}result_item ri ON ri.task_id = ft.collection_id
-		WHERE NOT EXISTS (SELECT 1 FROM files_by_task f WHERE f.result_id = ft.id)
-		GROUP BY ft.id, {filename}
-	),
-	legacy_by_task AS (
-		SELECT id, SUM(CAST(CASE WHEN filename <> '' THEN 1 ELSE 0 END AS bigint)) AS files,
-		       SUM(CAST(pages AS bigint)) AS pages
-		FROM legacy_by_file GROUP BY id
 	)
 	SELECT ft.day_key, ft.user_id, ft.username,
 	       SUM(CAST(1 AS bigint)),
 	       SUM(CAST(CASE WHEN ft.task_status = 'COMPLETED' THEN 1 ELSE 0 END AS bigint)),
 	       SUM(CAST(CASE WHEN ft.task_status = 'FAILED' THEN 1 ELSE 0 END AS bigint)),
-	       SUM(COALESCE(f.files, NULLIF(l.files, 0), ft.files_processed)),
-	       SUM(COALESCE(f.pages, l.pages, 0))
+	       SUM(COALESCE(f.files, ft.files_processed)),
+	       SUM(COALESCE(f.pages, 0))
 	FROM filtered_tasks ft
 	LEFT JOIN files_by_task f ON f.result_id = ft.id
-	LEFT JOIN legacy_by_task l ON l.id = ft.id
 	GROUP BY ft.day_key, ft.user_id, ft.username
 	ORDER BY ft.day_key, ft.user_id
 `
@@ -209,8 +196,6 @@ func (s *Store) ProcessingStatistics(ctx context.Context, f StatisticsFilter) ([
 	query := strings.NewReplacer(
 		"{db}", "", "{user}", `"user"`, "{from}", "$1", "{until}", "$2",
 		"{day}", "to_char(r.created_at + ($3::integer * interval '1 minute'), 'YYYY-MM-DD')",
-		"{filename}", "LOWER(COALESCE(ri.data->>'nombre_archivo', ri.data->>'filename', ''))",
-		"{page}", "NULLIF(ri.data->>'pagina', '')",
 		"{filters}", filters,
 	).Replace(processingQuery)
 	rows, err := s.pool.Query(ctx, query, args...)
@@ -239,8 +224,6 @@ func (s *SQLServerStore) ProcessingStatistics(ctx context.Context, f StatisticsF
 	query := strings.NewReplacer(
 		"{db}", "dbo.", "{user}", "dbo.[user]", "{from}", "@p1", "{until}", "@p2",
 		"{day}", "CONVERT(char(10), DATEADD(minute, CAST(@p3 AS int), r.created_at), 23)",
-		"{filename}", "LOWER(COALESCE(JSON_VALUE(ri.data, '$.nombre_archivo'), JSON_VALUE(ri.data, '$.filename'), '')) COLLATE Latin1_General_100_BIN2",
-		"{page}", "NULLIF(JSON_VALUE(ri.data, '$.pagina'), '') COLLATE Latin1_General_100_BIN2",
 		"{filters}", filters,
 	).Replace(processingQuery)
 	rows, err := s.pool.QueryContext(ctx, query, args...)

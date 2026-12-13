@@ -2,12 +2,9 @@ package db
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
-	"reflect"
-	"slices"
 	"testing"
 	"time"
 )
@@ -57,25 +54,24 @@ func TestSQLServerPersistence(t *testing.T) {
 	}
 
 	taskID := "integration-" + suffix
-	resultID, err := store.CreateTask(ctx, taskID, user.ID, 0, 1, "cude")
+	resultID, err := store.CreateTask(ctx, taskID, user.ID, 0, 1, "rode")
 	check(err)
 	defer store.DeleteTask(ctx, taskID)
-	_, err = store.InsertResultFile(ctx, resultID, taskID, ResultFile{Filename: "Álbum.pdf", Pages: 2, SizeBytes: 2048})
+	fileID, err := store.InsertResultFile(ctx, resultID, taskID, ResultFile{
+		Filename:  "Álbum.pdf",
+		FilePath:  "C:/DIGPYSSKPGN01/PGNDDHH/I2318/Álbum.pdf",
+		Pages:     2,
+		SizeBytes: 2048,
+	})
 	check(err)
 	check(store.UpdateResultFilesDir(ctx, taskID, "/documentos/"))
 
-	// Seed the result items a Python worker will write once it supports SQL Server.
-	items := []string{
-		`{"nombre_archivo":"Álbum.pdf","pagina":1,"nombre_clase":"rotado","confianza":"95.2%"}`,
-		`{"nombre_archivo":"Álbum.pdf","pagina":2,"nombre_clase":"rotado","confianza":"79%","extra":"sí"}`,
-	}
-	for _, item := range items {
-		_, err = store.pool.ExecContext(ctx, `
-			INSERT INTO dbo.result_item (result_id, empresa_id, task_id, data)
-			VALUES (@p1, (SELECT empresa_id FROM dbo.result WHERE id = @p1), @p2, @p3)
-		`, resultID, taskID, item)
-		check(err)
-	}
+	// Seed result_page rows as written by the Python worker.
+	_, err = store.pool.ExecContext(ctx, `
+		INSERT INTO dbo.result_page (result_file_id, pagina, es_rotado, conf_rotacion, tiempo_inferencia)
+		VALUES (@p1, 1, 1, 95.20, 0.2500), (@p1, 2, 1, 79.00, 0.2000)
+	`, fileID)
+	check(err)
 	_, err = store.pool.ExecContext(ctx, `UPDATE dbo.result_status SET total_items_processed = 2 WHERE result_id = @p1`, resultID)
 	check(err)
 	status, err := store.FinalizeIngestion(ctx, resultID, 1, 2)
@@ -93,34 +89,35 @@ func TestSQLServerPersistence(t *testing.T) {
 		t.Fatalf("reopening database did not preserve task and status: %+v", task)
 	}
 
-	first, err := reopened.FirstResultItem(ctx, taskID)
+	kind, err := reopened.DetectExportKind(ctx, taskID)
 	check(err)
-	var expected, actual map[string]any
-	check(json.Unmarshal([]byte(items[0]), &expected))
-	expected["file_path"] = "/documentos/Álbum.pdf"
-	check(json.Unmarshal(first, &actual))
-	if !reflect.DeepEqual(actual, expected) {
-		t.Fatalf("first result = %v, want %v", actual, expected)
+	if kind != ExportKindWorker {
+		t.Fatalf("export kind = %q, want %q", kind, ExportKindWorker)
 	}
+
+	var pages []ResultPageExport
+	check(reopened.ForEachResultPage(ctx, taskID, func(p ResultPageExport) error {
+		pages = append(pages, p)
+		return nil
+	}))
+	if len(pages) != 2 || pages[0].Pagina != 1 || !pages[0].EsRotado || pages[0].ConfRotacion == nil || *pages[0].ConfRotacion != 95.2 {
+		t.Fatalf("unexpected exported pages: %+v", pages)
+	}
+
 	files, err := reopened.ListResultFileMetadata(ctx, resultID)
 	check(err)
-	if len(files) != 1 || files[0].FilePath != "/documentos/Álbum.pdf" {
+	if len(files) != 1 || files[0].FilePath != "/documentos/Álbum.pdf" || files[0].Carpeta == nil || *files[0].Carpeta != "I2318" {
 		t.Fatalf("unexpected file metadata: %+v", files)
 	}
-	keys, err := reopened.ResultItemKeys(ctx, taskID)
-	check(err)
-	slices.Sort(keys)
-	if want := []string{"confianza", "extra", "nombre_archivo", "nombre_clase", "pagina"}; !slices.Equal(keys, want) {
-		t.Fatalf("result keys = %v, want %v", keys, want)
-	}
+
 	stop := errors.New("stop reading")
 	calls := 0
-	err = reopened.ForEachResultItem(ctx, taskID, func([]byte) error {
+	err = reopened.ForEachResultPage(ctx, taskID, func(ResultPageExport) error {
 		calls++
 		return stop
 	})
 	if !errors.Is(err, stop) || calls != 1 {
-		t.Fatalf("stopping result iteration returned %v after %d calls", err, calls)
+		t.Fatalf("stopping page iteration returned %v after %d calls", err, calls)
 	}
 
 	start := time.Now().Add(-time.Minute)
@@ -130,14 +127,6 @@ func TestSQLServerPersistence(t *testing.T) {
 	if len(report) != 1 || report[0].TaskID != taskID || report[0].FilePath != "/documentos/Álbum.pdf" ||
 		report[0].AlertsCount != 1 || report[0].Pages != 2 || report[0].SizeBytes != 2048 {
 		t.Fatalf("unexpected report for registered file: %+v", report)
-	}
-
-	_, err = store.pool.ExecContext(ctx, `DELETE FROM dbo.result_file WHERE result_id = @p1`, resultID)
-	check(err)
-	report, err = reopened.ListFileReportRows(ctx, []int{user.ID}, "", nil, nil)
-	check(err)
-	if len(report) != 1 || report[0].Filename != "álbum.pdf" || report[0].AlertsCount != 1 || report[0].Pages != 2 {
-		t.Fatalf("unexpected fallback report for historical task: %+v", report)
 	}
 
 	check(reopened.DeleteTask(ctx, taskID))

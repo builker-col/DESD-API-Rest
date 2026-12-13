@@ -1,16 +1,65 @@
-import json
 import time
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import MetaData, and_, bindparam, case, cast, create_engine, func, insert, select, update
+from sqlalchemy import MetaData, and_, bindparam, case, cast, create_engine, func, insert, select, text, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Connection, make_url
 
 from config import Config
+from services.page_row import build_result_page_row, merge_result_page_rows
+
+
+_SQLSERVER_UPSERT_PAGE = text("""
+    UPDATE dbo.result_page WITH (UPDLOCK, HOLDLOCK)
+    SET es_rotado = CASE WHEN :conf_rotacion IS NOT NULL THEN :es_rotado ELSE es_rotado END,
+        conf_rotacion = COALESCE(:conf_rotacion, conf_rotacion),
+        es_inclinado = CASE WHEN :conf_inclinacion IS NOT NULL THEN :es_inclinado ELSE es_inclinado END,
+        conf_inclinacion = COALESCE(:conf_inclinacion, conf_inclinacion),
+        tiene_corte = CASE WHEN :conf_corte IS NOT NULL THEN :tiene_corte ELSE tiene_corte END,
+        conf_corte = COALESCE(:conf_corte, conf_corte),
+        es_ilegible = CASE WHEN :conf_legibilidad IS NOT NULL THEN :es_ilegible ELSE es_ilegible END,
+        conf_legibilidad = COALESCE(:conf_legibilidad, conf_legibilidad),
+        es_blanco = CASE WHEN :conf_blanco IS NOT NULL THEN :es_blanco ELSE es_blanco END,
+        es_blanco_dudoso = CASE WHEN :conf_blanco IS NOT NULL THEN :es_blanco_dudoso ELSE es_blanco_dudoso END,
+        conf_blanco = COALESCE(:conf_blanco, conf_blanco),
+        fallo = :fallo,
+        tiempo_inferencia = COALESCE(:tiempo_inferencia, tiempo_inferencia)
+    WHERE result_file_id = :result_file_id AND pagina = :pagina;
+
+    IF @@ROWCOUNT = 0
+        INSERT INTO dbo.result_page (
+            result_file_id, pagina,
+            es_rotado, conf_rotacion,
+            es_inclinado, conf_inclinacion,
+            tiene_corte, conf_corte,
+            es_ilegible, conf_legibilidad,
+            es_blanco, es_blanco_dudoso, conf_blanco,
+            fallo, tiempo_inferencia
+        ) VALUES (
+            :result_file_id, :pagina,
+            :es_rotado, :conf_rotacion,
+            :es_inclinado, :conf_inclinacion,
+            :tiene_corte, :conf_corte,
+            :es_ilegible, :conf_legibilidad,
+            :es_blanco, :es_blanco_dudoso, :conf_blanco,
+            :fallo, :tiempo_inferencia
+        );
+""")
+
+_SQLSERVER_MARK_PAGE_FAILED = text("""
+    UPDATE dbo.result_page WITH (UPDLOCK, HOLDLOCK)
+    SET fallo = 1
+    WHERE result_file_id = :result_file_id AND pagina = :pagina;
+
+    IF @@ROWCOUNT = 0
+        INSERT INTO dbo.result_page (result_file_id, pagina, fallo)
+        VALUES (:result_file_id, :pagina, 1);
+""")
 
 
 class DatabaseService:
-    """Persiste resultados y actualiza el progreso de cada tarea en una sola transacción."""
+    """Persiste resultados por página en result_page y actualiza el progreso en una transacción."""
 
     def __init__(self) -> None:
         self.sqlserver = Config.DB_ENGINE == "sqlserver"
@@ -26,8 +75,9 @@ class DatabaseService:
             raise ValueError(f"DB_ENGINE no válido: {Config.DB_ENGINE}")
 
         schema = "dbo" if self.sqlserver else None
-        required_tables = {"result", "result_status", "result_item", "result_file", "activity_event", "user"}
+        required_tables = {"result", "result_status", "result_page", "result_file", "activity_event", "user"}
         required_status_cols = {"total_items_expected", "total_items_processed"}
+        required_page_cols = {"result_file_id", "pagina", "es_rotado", "es_blanco_dudoso", "fallo"}
         for attempt in range(1, 31):
             metadata = MetaData()
             metadata.reflect(
@@ -38,8 +88,7 @@ class DatabaseService:
             if (
                 required_tables.issubset(tables)
                 and required_status_cols.issubset(tables["result_status"].c.keys())
-                and "result_file_id" in tables["result_item"].c
-                and "empresa_id" in tables["result_item"].c
+                and required_page_cols.issubset(tables["result_page"].c.keys())
                 and "event_source" in tables["activity_event"].c
             ):
                 break
@@ -49,7 +98,7 @@ class DatabaseService:
             time.sleep(2)
 
         self.results_table = tables["result"]
-        self.result_item_table = tables["result_item"]
+        self.result_page_table = tables["result_page"]
         self.result_file_table = tables["result_file"]
         self.activity_table = tables["activity_event"]
         self.user_table = tables["user"]
@@ -63,7 +112,6 @@ class DatabaseService:
             else_="RUNNING",
         )
         if not self.sqlserver:
-            # PostgreSQL stores this field as an enum. SQL Server stores it as a string.
             status = cast(status, columns.status.type)
 
         self.update_progress = (
@@ -91,14 +139,6 @@ class DatabaseService:
             select(self.results_table.c.id).where(self.results_table.c.collection_id == task_id)
         )
 
-    def _get_result_keys(self, connection: Connection, task_id: str) -> tuple[int | None, int | None]:
-        """Devuelve (id, empresa_id) del resultado, o (None, None) si no existe."""
-        results = self.results_table.c
-        row = connection.execute(
-            select(results.id, results.empresa_id).where(results.collection_id == task_id)
-        ).first()
-        return (row[0], row[1]) if row else (None, None)
-
     def _get_file_pk(self, connection: Connection, result_pk: int, filename: str) -> int | None:
         """Resuelve el archivo por nombre para mensajes que no traen result_file_id."""
         files = self.result_file_table.c
@@ -107,56 +147,83 @@ class DatabaseService:
         ).all()
         return ids[0] if len(ids) == 1 else None
 
+    def _upsert_pages(self, connection: Connection, rows: list[dict[str, Any]]) -> None:
+        if not rows:
+            return
+        deduped = merge_result_page_rows(rows)
+        if self.sqlserver:
+            for row in deduped:
+                connection.execute(_SQLSERVER_UPSERT_PAGE, row)
+            return
+
+        table = self.result_page_table
+        stmt = pg_insert(table).values(deduped)
+        ex = stmt.excluded
+        c = table.c
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["result_file_id", "pagina"],
+            set_={
+                "es_rotado": case((ex.conf_rotacion.is_not(None), ex.es_rotado), else_=c.es_rotado),
+                "conf_rotacion": func.coalesce(ex.conf_rotacion, c.conf_rotacion),
+                "es_inclinado": case((ex.conf_inclinacion.is_not(None), ex.es_inclinado), else_=c.es_inclinado),
+                "conf_inclinacion": func.coalesce(ex.conf_inclinacion, c.conf_inclinacion),
+                "tiene_corte": case((ex.conf_corte.is_not(None), ex.tiene_corte), else_=c.tiene_corte),
+                "conf_corte": func.coalesce(ex.conf_corte, c.conf_corte),
+                "es_ilegible": case((ex.conf_legibilidad.is_not(None), ex.es_ilegible), else_=c.es_ilegible),
+                "conf_legibilidad": func.coalesce(ex.conf_legibilidad, c.conf_legibilidad),
+                "es_blanco": case((ex.conf_blanco.is_not(None), ex.es_blanco), else_=c.es_blanco),
+                "es_blanco_dudoso": case((ex.conf_blanco.is_not(None), ex.es_blanco_dudoso), else_=c.es_blanco_dudoso),
+                "conf_blanco": func.coalesce(ex.conf_blanco, c.conf_blanco),
+                "fallo": ex.fallo,
+                "tiempo_inferencia": func.coalesce(ex.tiempo_inferencia, c.tiempo_inferencia),
+            },
+        )
+        connection.execute(stmt)
+
     def flush_page_batch(self, records: list[dict[str, Any]]) -> None:
-        """Inserta los resultados en lote y actualiza los contadores por tarea."""
+        """Inserta/actualiza las páginas en result_page y actualiza el progreso por tarea."""
         if not records:
             return
 
         now = self._now()
-        all_rows = []
         task_agg: dict[str, dict[str, Any]] = {}
+        valid_records: list[dict[str, Any]] = []
         for record in records:
-            items = record["items"]
-            if not items:
+            predictions = record.get("predictions") or []
+            if not predictions:
                 continue
-
             task_id = str(record["task_id"])
-            all_rows.extend({
-                "task_id": task_id,
-                "result_file_id": record.get("result_file_id") or None,
-                "data": json.dumps(item, ensure_ascii=False, allow_nan=False) if self.sqlserver else item,
-                "created_at": now,
-            } for item in items)
-
+            valid_records.append(record)
             agg = task_agg.setdefault(task_id, {"added": 0, "max_file_idx": 0, "filename": ""})
-            agg["added"] += len(items)
+            agg["added"] += len(predictions)
             file_index = record.get("file_index") or 0
             if file_index >= agg["max_file_idx"]:
                 agg["max_file_idx"] = file_index
                 agg["filename"] = record.get("current_file") or agg["filename"]
 
-        if not all_rows:
+        if not valid_records:
             return
 
         with self.engine.begin() as connection:
-            result_keys = {task_id: self._get_result_keys(connection, task_id) for task_id in task_agg}
-            result_ids = {task_id: keys[0] for task_id, keys in result_keys.items()}
+            result_ids = {task_id: self._get_result_pk(connection, task_id) for task_id in task_agg}
             file_ids: dict[tuple[int, str], int | None] = {}
-            for row in all_rows:
-                result_pk, row["empresa_id"] = result_keys[row["task_id"]]
-                row["result_id"] = result_pk
-                if result_pk is None:
-                    row["result_file_id"] = None
-                elif row["result_file_id"] is None:
-                    item = row["data"] if isinstance(row["data"], dict) else json.loads(row["data"])
-                    key = (result_pk, item.get("nombre_archivo", ""))
-                    if key not in file_ids:
-                        file_ids[key] = self._get_file_pk(connection, *key)
-                    row["result_file_id"] = file_ids[key]
-            # SQL Server rejects OUTPUT without INTO on tables with a trigger.
-            connection.execute(insert(self.result_item_table).inline(), all_rows)
+            page_rows: list[dict[str, Any]] = []
 
-            # Lock status rows in a consistent order across worker replicas.
+            for record in valid_records:
+                task_id = str(record["task_id"])
+                result_pk = result_ids.get(task_id)
+                file_pk = record.get("result_file_id") or None
+                if file_pk is None and result_pk is not None:
+                    fname = record.get("current_file") or ""
+                    key = (result_pk, fname)
+                    if key not in file_ids:
+                        file_ids[key] = self._get_file_pk(connection, result_pk, fname)
+                    file_pk = file_ids[key]
+                if file_pk is not None and record.get("page") is not None:
+                    page_rows.append(build_result_page_row(file_pk, record["page"], record["predictions"]))
+
+            self._upsert_pages(connection, page_rows)
+
             updates = sorted((pk, task_id) for task_id, pk in result_ids.items() if pk is not None)
             for result_pk, task_id in updates:
                 connection.execute(
@@ -179,7 +246,7 @@ class DatabaseService:
         message_id: str | None = None,
         attempt: int = 1,
     ) -> None:
-        """Avanza el progreso de una página enviada a DLQ y registra el fallo."""
+        """Avanza el progreso de una página enviada a DLQ, marca fallo en result_page y registra el evento."""
         if failed_items <= 0:
             return
         now = self._now()
@@ -205,6 +272,20 @@ class DatabaseService:
             ).one()
             if result_file_id is None and current_file:
                 result_file_id = self._get_file_pk(connection, result_pk, current_file)
+            if result_file_id is not None and page is not None:
+                if self.sqlserver:
+                    connection.execute(
+                        _SQLSERVER_MARK_PAGE_FAILED,
+                        {"result_file_id": int(result_file_id), "pagina": int(page)},
+                    )
+                else:
+                    stmt = pg_insert(self.result_page_table).values(
+                        result_file_id=int(result_file_id), pagina=int(page), fallo=True
+                    ).on_conflict_do_update(
+                        index_elements=["result_file_id", "pagina"],
+                        set_={"fallo": True},
+                    )
+                    connection.execute(stmt)
             event = {
                 "actor_id": actor_id,
                 "actor_name": actor_name,

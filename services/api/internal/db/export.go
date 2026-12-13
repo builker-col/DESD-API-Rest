@@ -7,73 +7,91 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// La ruta sale del archivo enlazado; los resultados sin enlace se asocian por
-// nombre cuando no es ambiguo.
-const postgresResultExport = `
-		SELECT item.data, COALESCE(linked.file_path, files.file_path)
-		FROM result_item item
-		LEFT JOIN result_file linked ON linked.id = item.result_file_id
-		LEFT JOIN (
-			SELECT LOWER(filename) AS filename,
-			       CASE WHEN MIN(file_path) = MAX(file_path) THEN MIN(file_path) END AS file_path
-			FROM result_file WHERE task_id = $1
-			GROUP BY LOWER(filename)
-		) files ON item.result_file_id IS NULL
-		       AND files.filename = LOWER(COALESCE(item.data->>'nombre_archivo', item.data->>'filename'))
-		WHERE item.task_id = $1
-		ORDER BY item.id
-	`
-
-func (s *Store) HasResultItems(ctx context.Context, taskID string) (bool, error) {
+func (s *Store) DetectExportKind(ctx context.Context, taskID string) (string, error) {
 	var one int
-	err := s.pool.QueryRow(ctx, `SELECT 1 FROM result_item WHERE task_id = $1 LIMIT 1`, taskID).Scan(&one)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
+	err := s.pool.QueryRow(ctx, `
+		SELECT 1
+		FROM result_page rp
+		JOIN result_file rf ON rf.id = rp.result_file_id
+		WHERE rf.task_id = $1
+		LIMIT 1
+	`, taskID).Scan(&one)
+	if err == nil {
+		return ExportKindWorker, nil
 	}
-	return err == nil, err
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return "", err
+	}
+
+	err = s.pool.QueryRow(ctx, `
+		SELECT 1
+		FROM result_file rf
+		LEFT JOIN result_duplicate rd ON rd.result_file_id = rf.id
+		WHERE rf.task_id = $1
+		  AND (rf.dup_revisado OR rd.result_file_id IS NOT NULL)
+		LIMIT 1
+	`, taskID).Scan(&one)
+	if err == nil {
+		return ExportKindDuplicate, nil
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return "", err
 }
 
-func (s *Store) FirstResultItem(ctx context.Context, taskID string) ([]byte, error) {
-	raw, err := scanResultExport(s.pool.QueryRow(ctx, postgresResultExport+" LIMIT 1", taskID))
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
-	}
-	return raw, err
-}
-
-func (s *Store) ResultItemKeys(ctx context.Context, taskID string) ([]string, error) {
+func (s *Store) ForEachResultPage(ctx context.Context, taskID string, visit func(ResultPageExport) error) error {
 	rows, err := s.pool.Query(ctx, `
-		SELECT DISTINCT jsonb_object_keys(data) AS k
-		FROM result_item WHERE task_id = $1
+		SELECT rf.task_id, rf.filename, rf.file_path, rp.pagina,
+		       rp.es_rotado, rp.conf_rotacion::double precision,
+		       rp.es_inclinado, rp.conf_inclinacion::double precision,
+		       rp.tiene_corte, rp.conf_corte::double precision,
+		       rp.es_ilegible, rp.conf_legibilidad::double precision,
+		       rp.es_blanco, rp.es_blanco_dudoso, rp.conf_blanco::double precision,
+		       rp.fallo, rp.tiempo_inferencia::double precision
+		FROM result_page rp
+		JOIN result_file rf ON rf.id = rp.result_file_id
+		WHERE rf.task_id = $1
+		ORDER BY rf.id, rp.pagina
 	`, taskID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var keys []string
-	for rows.Next() {
-		var key string
-		if err := rows.Scan(&key); err == nil {
-			keys = append(keys, key)
-		}
-	}
-	return keys, nil
-}
-
-func (s *Store) ForEachResultItem(ctx context.Context, taskID string, visit func([]byte) error) error {
-	rows, err := s.pool.Query(ctx, postgresResultExport, taskID)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 
 	for rows.Next() {
-		raw, err := scanResultExport(rows)
+		item, err := scanResultPageExport(rows)
 		if err != nil {
 			return err
 		}
-		if err := visit(raw); err != nil {
+		if err := visit(item); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+func (s *Store) ForEachResultDuplicate(ctx context.Context, taskID string, visit func(ResultDuplicateExport) error) error {
+	rows, err := s.pool.Query(ctx, `
+		SELECT rf.task_id, rf.filename, rf.file_path,
+		       rd.pagina1, rd.pagina2, rd.similitud::double precision
+		FROM result_file rf
+		LEFT JOIN result_duplicate rd ON rd.result_file_id = rf.id
+		WHERE rf.task_id = $1
+		  AND (rf.dup_revisado OR rd.result_file_id IS NOT NULL)
+		ORDER BY rf.id, rd.pagina1, rd.pagina2
+	`, taskID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		item, err := scanResultDuplicateExport(rows)
+		if err != nil {
+			return err
+		}
+		if err := visit(item); err != nil {
 			return err
 		}
 	}

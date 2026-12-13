@@ -12,11 +12,11 @@ type activityTestStore interface {
 	CreateUser(context.Context, string, string, string, bool) (*User, error)
 	DeleteUser(context.Context, int) (bool, error)
 	CreateTask(context.Context, string, int, int, int, string) (int, error)
-	DeleteTask(context.Context, string) error
 	GetTaskByCollectionID(context.Context, string) (*Result, error)
 	TaskExists(context.Context, string) (bool, error)
-	SetTaskStatus(context.Context, int, string, int) error
+	DeleteTask(context.Context, string) error
 	InsertResultFile(context.Context, int, string, ResultFile) (int, error)
+	SetTaskStatus(context.Context, int, string, int) error
 	RecordActivity(context.Context, ActivityEvent) error
 	ListActivity(context.Context, ActivityFilter) ([]ActivityEvent, error)
 	ProcessingStatistics(context.Context, StatisticsFilter) ([]DailyUserProcessing, error)
@@ -25,7 +25,7 @@ type activityTestStore interface {
 func TestActivityPersistence(t *testing.T) {
 	for _, engine := range []string{"postgres", "sqlserver"} {
 		t.Run(engine, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
 			check := func(err error) {
 				t.Helper()
@@ -33,12 +33,15 @@ func TestActivityPersistence(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			var store activityTestStore
-			var addLegacy func(string, string) error
-			var cleanActivity func(int)
-			var purge func(int) error
-			var addLinked func(int, int, string, string) error
-			var prediction func(int, int) (string, error)
+
+			var (
+				store         activityTestStore
+				addPage       func(fileID int) error
+				pageSummaryFn func(fileID int) (string, error)
+				purge         func(userID int) error
+				cleanActivity func(userID int)
+			)
+
 			switch engine {
 			case "postgres":
 				dsn := os.Getenv("DESD_TEST_POSTGRES_URI")
@@ -49,27 +52,23 @@ func TestActivityPersistence(t *testing.T) {
 				check(err)
 				defer s.Close()
 				store = s
-				addLegacy = func(task, payload string) error {
-					_, err := s.pool.Exec(ctx, "INSERT INTO result_item (task_id, data) VALUES ($1, $2::jsonb)", task, payload)
+				addPage = func(fileID int) error {
+					_, err := s.pool.Exec(ctx, `
+						INSERT INTO result_page (result_file_id, pagina, es_rotado, conf_rotacion, tiene_corte, conf_corte, es_blanco, conf_blanco, tiempo_inferencia)
+						VALUES ($1, 1, TRUE, 95.50, FALSE, 70.00, TRUE, 88.00, 1.0000)
+					`, fileID)
 					return err
 				}
-				addLinked = func(result, file int, task, payload string) error {
-					_, err := s.pool.Exec(ctx, "INSERT INTO result_item (result_id, empresa_id, result_file_id, task_id, data) VALUES ($1, (SELECT empresa_id FROM result WHERE id = $1), $2, $3, $4::jsonb)", result, file, task, payload)
-					return err
-				}
-				prediction = func(result, file int) (string, error) {
-					return predictionSummary(s.pool.QueryRow(ctx, `SELECT COUNT(*) OVER (), CAST(rotacion AS text), CAST(rotacion_confianza_pct AS float), CAST(corte AS text),
-					CAST(corte_confianza_pct AS float), CAST(inclinacion AS text), CAST(tiempo_inferencia AS float), CAST(blanco AS text), CAST(blanco_confianza_pct AS float)
-					FROM result_prediction WHERE result_id = $1 AND result_file_id = $2`, result, file))
+				pageSummaryFn = func(fileID int) (string, error) {
+					return pageSummary(s.pool.QueryRow(ctx, `
+						SELECT COUNT(*) OVER (), es_rotado, conf_rotacion::double precision,
+						       tiene_corte, conf_corte::double precision, es_inclinado,
+						       tiempo_inferencia::double precision, es_blanco, conf_blanco::double precision
+						FROM result_page WHERE result_file_id = $1
+					`, fileID))
 				}
 				purge = func(id int) error {
 					_, err := s.pool.Exec(ctx, "DELETE FROM result_status WHERE result_id IN (SELECT id FROM result WHERE user_id = $1)", id)
-					if err == nil {
-						_, err = s.pool.Exec(ctx, "DELETE FROM result_item WHERE task_id IN (SELECT collection_id FROM result WHERE user_id = $1)", id)
-					}
-					if err == nil {
-						_, err = s.pool.Exec(ctx, "DELETE FROM result_prediction WHERE result_id IN (SELECT id FROM result WHERE user_id = $1)", id)
-					}
 					if err == nil {
 						_, err = s.pool.Exec(ctx, "DELETE FROM result WHERE user_id = $1", id)
 					}
@@ -88,24 +87,24 @@ func TestActivityPersistence(t *testing.T) {
 				check(err)
 				defer s.Close()
 				store = s
-				addLegacy = func(task, payload string) error {
-					_, err := s.pool.ExecContext(ctx, "INSERT INTO dbo.result_item (task_id, data) VALUES (@p1, @p2)", task, payload)
+				addPage = func(fileID int) error {
+					_, err := s.pool.ExecContext(ctx, `
+						INSERT INTO dbo.result_page (result_file_id, pagina, es_rotado, conf_rotacion, tiene_corte, conf_corte, es_blanco, conf_blanco, tiempo_inferencia)
+						VALUES (@p1, 1, 1, 95.50, 0, 70.00, 1, 88.00, 1.0000)
+					`, fileID)
 					return err
 				}
-				addLinked = func(result, file int, task, payload string) error {
-					_, err := s.pool.ExecContext(ctx, "INSERT INTO dbo.result_item (result_id, empresa_id, result_file_id, task_id, data) VALUES (@p1, (SELECT empresa_id FROM dbo.result WHERE id = @p1), @p2, @p3, @p4)", result, file, task, payload)
-					return err
-				}
-				prediction = func(result, file int) (string, error) {
-					return predictionSummary(s.pool.QueryRowContext(ctx, `SELECT COUNT(*) OVER (), CAST(rotacion AS varchar(1)), CAST(rotacion_confianza_pct AS float), CAST(corte AS varchar(1)),
-					CAST(corte_confianza_pct AS float), CAST(inclinacion AS varchar(1)), CAST(tiempo_inferencia AS float), CAST(blanco AS varchar(1)), CAST(blanco_confianza_pct AS float)
-					FROM dbo.result_prediction WHERE result_id = @p1 AND result_file_id = @p2`, result, file))
+				pageSummaryFn = func(fileID int) (string, error) {
+					return pageSummary(s.pool.QueryRowContext(ctx, `
+						SELECT COUNT(*) OVER (), es_rotado, CAST(conf_rotacion AS float),
+						       tiene_corte, CAST(conf_corte AS float), es_inclinado,
+						       CAST(tiempo_inferencia AS float), es_blanco, CAST(conf_blanco AS float)
+						FROM dbo.result_page WHERE result_file_id = @p1
+					`, fileID))
 				}
 				purge = func(id int) error {
 					_, err := s.pool.ExecContext(ctx, `
 						DELETE FROM dbo.result_status WHERE result_id IN (SELECT id FROM dbo.result WHERE user_id = @p1);
-						DELETE FROM dbo.result_item WHERE task_id IN (SELECT collection_id FROM dbo.result WHERE user_id = @p1);
-						DELETE FROM dbo.result_prediction WHERE result_id IN (SELECT id FROM dbo.result WHERE user_id = @p1);
 						DELETE FROM dbo.result WHERE user_id = @p1;`, id)
 					return err
 				}
@@ -129,19 +128,22 @@ func TestActivityPersistence(t *testing.T) {
 			task, err := store.CreateTask(ctx, name, user.ID, 0, 2, "rode")
 			check(err)
 			defer store.DeleteTask(ctx, name)
-			for _, file := range []ResultFile{{Filename: "primer.pdf", Pages: 2}, {Filename: "segundo.pdf", Pages: 3}} {
+			for _, file := range []ResultFile{
+				{Filename: "primer.pdf", FilePath: "C:/root/I1001/primer.pdf", Pages: 2},
+				{Filename: "segundo.pdf", FilePath: "C:/root/I1001/segundo.pdf", Pages: 3},
+			} {
 				_, err = store.InsertResultFile(ctx, task, name, file)
 				check(err)
 			}
 			check(store.SetTaskStatus(ctx, task, "COMPLETED", 2))
 
-			legacy := name + "-legacy"
-			oldTask, err := store.CreateTask(ctx, legacy, user.ID, 0, 1, "rode,cude")
+			failedName := name + "-failed"
+			failedTask, err := store.CreateTask(ctx, failedName, user.ID, 0, 1, "rode,cude")
 			check(err)
-			defer store.DeleteTask(ctx, legacy)
-			check(store.SetTaskStatus(ctx, oldTask, "FAILED", 1))
-			check(addLegacy(legacy, `{"nombre_archivo":"viejo.pdf","pagina":1,"modelo":"rode"}`))
-			check(addLegacy(legacy, `{"nombre_archivo":"viejo.pdf","pagina":1,"modelo":"cude"}`))
+			defer store.DeleteTask(ctx, failedName)
+			_, err = store.InsertResultFile(ctx, failedTask, failedName, ResultFile{Filename: "viejo.pdf", Pages: 1})
+			check(err)
+			check(store.SetTaskStatus(ctx, failedTask, "FAILED", 1))
 
 			f := StatisticsFilter{
 				From: now.Add(-time.Hour), Until: now.Add(time.Hour),
@@ -188,19 +190,13 @@ func TestActivityPersistence(t *testing.T) {
 				t.Fatalf("unexpected next event: %+v", events)
 			}
 
-			page, err := store.InsertResultFile(ctx, task, name, ResultFile{Filename: "tercero.pdf", Pages: 1})
+			fileID, err := store.InsertResultFile(ctx, task, name, ResultFile{Filename: "tercero.pdf", Pages: 1})
 			check(err)
-			for _, payload := range []string{
-				`{"nombre_archivo":"tercero.pdf","pagina":1,"modelo":"rode","nombre_clase":"rotado","confianza":"95.50%","tiempo_inferencia":0.25}`,
-				`{"nombre_archivo":"tercero.pdf","pagina":1,"modelo":"cude","nombre_clase":"sin corte de informacion","confianza":"70.00%","tiempo_inferencia":0.5}`,
-				`{"nombre_archivo":"tercero.pdf","pagina":1,"modelo":"blanco","nombre_clase":"en blanco","confianza":"88.00%","tiempo_inferencia":0.25}`,
-			} {
-				check(addLinked(task, page, name, payload))
-			}
-			got, err := prediction(task, page)
+			check(addPage(fileID))
+			got, err := pageSummaryFn(fileID)
 			check(err)
-			if want := "1 rows rotacion=1:95.5 corte=1:70 inclinacion=0 blanco=1:88 tiempo=1"; got != want {
-				t.Fatalf("prediction = %q, want %q", got, want)
+			if want := "1 rows rotado=true:95.5 corte=false:70 inclinado=false blanco=true:88 tiempo=1"; got != want {
+				t.Fatalf("page = %q, want %q", got, want)
 			}
 
 			check(store.RecordActivity(ctx, ActivityEvent{ActorID: user.ID, ActorName: name, Action: "csv_requested", TargetID: name, HTTPStatus: 200}))
@@ -218,7 +214,7 @@ func TestActivityPersistence(t *testing.T) {
 			if deleted != nil || !exists {
 				t.Fatalf("soft delete: task=%+v reserved=%v", deleted, exists)
 			}
-			if got, err = prediction(task, page); err != nil || got[0] != '1' {
+			if got, err = pageSummaryFn(fileID); err != nil || got[0] != '1' {
 				t.Fatalf("trace lost after delete: %q %v", got, err)
 			}
 			f.Status = ""
@@ -231,14 +227,13 @@ func TestActivityPersistence(t *testing.T) {
 	}
 }
 
-func predictionSummary(row interface{ Scan(...any) error }) (string, error) {
+func pageSummary(row interface{ Scan(...any) error }) (string, error) {
 	var count int
-	var rotation, cut, tilt string
-	var blank string
+	var rotation, cut, tilt, blank bool
 	var rotationPct, cutPct, seconds, blankPct float64
 	if err := row.Scan(&count, &rotation, &rotationPct, &cut, &cutPct, &tilt, &seconds, &blank, &blankPct); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%d rows rotacion=%s:%v corte=%s:%v inclinacion=%s blanco=%s:%v tiempo=%v",
+	return fmt.Sprintf("%d rows rotado=%v:%v corte=%v:%v inclinado=%v blanco=%v:%v tiempo=%v",
 		count, rotation, rotationPct, cut, cutPct, tilt, blank, blankPct, seconds), nil
 }

@@ -4,13 +4,10 @@ erDiagram
   USER ||--o{ ENCARGADO_USERS : assigned_to
   RESULT ||--|| RESULT_STATUS : tracks
   RESULT ||--o{ RESULT_FILE : registers
-  RESULT o|--o{ RESULT_ITEM : contains
-  RESULT ||--o{ RESULT_PREDICTION : summarizes
-  RESULT_FILE ||--o{ RESULT_PREDICTION : pages
-  RESULT_FILE o|--o{ RESULT_ITEM : produces
+  RESULT_FILE ||--o{ RESULT_PAGE : pages
+  RESULT_FILE ||--o{ RESULT_DUPLICATE : duplicates
   RESULT o|--o{ ACTIVITY_EVENT : traces
   RESULT_FILE o|--o{ ACTIVITY_EVENT : traces
-  RESULT_ITEM ||--o| RESULT_DUPLICATE : details
 
   USER {
     int id PK
@@ -41,6 +38,7 @@ erDiagram
     int id PK
     varchar collection_id UK "task_id público"
     int user_id FK
+    int empresa_id FK
     timestamp created_at
     timestamp updated_at
     timestamp deleted_at "borrado lógico"
@@ -49,6 +47,7 @@ erDiagram
   RESULT_STATUS {
     int id PK
     int result_id FK
+    int empresa_id FK
     resultstatusenum status "UPLOADING|PENDING|RUNNING|COMPLETED|FAILED"
     int total_files
     int total_files_processed
@@ -62,6 +61,7 @@ erDiagram
   RESULT_FILE {
     int id PK
     int result_id FK "ON DELETE CASCADE"
+    int empresa_id FK
     varchar task_id "indexado"
     varchar filename
     text file_path "ruta origen o destino"
@@ -73,44 +73,34 @@ erDiagram
     float dpi_y "resolución vertical"
     boolean has_ocr "texto invisible en PDF"
     varchar compression "jpeg|deflate|lzw|mixed|..."
+    boolean dup_revisado "1 si duplicate revisó el archivo"
+    varchar carpeta "carpeta padre = número de caja"
     timestamp created_at
   }
 
-  RESULT_ITEM {
-    int id PK
-    int result_id FK "ON DELETE CASCADE"
-    int result_file_id FK "junto con result_id"
-    varchar task_id "indexado"
-    json data "JSON de compatibilidad"
-    timestamp created_at
-  }
-
-  RESULT_PREDICTION {
-    bigint id PK
-    int result_id FK
-    int result_file_id FK "junto con result_id"
-    int pagina "única por lote y archivo"
-    bit rotacion "1 si se usó el modelo"
-    numeric rotacion_confianza_pct
-    bit inclinacion
-    numeric inclinacion_confianza_pct
-    bit corte
-    numeric corte_confianza_pct
-    bit legibilidad
-    numeric legibilidad_confianza_pct
-    bit blanco
-    numeric blanco_confianza_pct
-    numeric tiempo_inferencia "total por página"
+  RESULT_PAGE {
+    int result_file_id PK,FK "ON DELETE CASCADE"
+    int pagina PK "idempotente por archivo y página"
+    boolean es_rotado "modelo rode"
+    numeric conf_rotacion "decimal(5,2), NULL si no corrió"
+    boolean es_inclinado "modelo tilde"
+    numeric conf_inclinacion "decimal(5,2)"
+    boolean tiene_corte "modelo cude"
+    numeric conf_corte "decimal(5,2)"
+    boolean es_ilegible "modelo legibility"
+    numeric conf_legibilidad "decimal(5,2)"
+    boolean es_blanco "modelo blanco"
+    boolean es_blanco_dudoso "exclusivo con es_blanco"
+    numeric conf_blanco "decimal(5,2)"
+    boolean fallo "1 si falló en DLQ"
+    numeric tiempo_inferencia "decimal(9,4), total por página"
   }
 
   RESULT_DUPLICATE {
-    bigint id PK
-    int result_item_id FK,UK
-    text filename
-    int pagina1
-    int pagina2
-    numeric similitud
-    text message
+    int result_file_id PK,FK "ON DELETE CASCADE"
+    int pagina1 PK
+    int pagina2 PK "CHECK pagina1 < pagina2"
+    numeric similitud "decimal(6,5), 0..1"
   }
 
   ACTIVITY_EVENT {

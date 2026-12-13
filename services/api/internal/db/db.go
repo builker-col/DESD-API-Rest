@@ -105,6 +105,85 @@ type ResultFile struct {
 	DPIY        *float64  `json:"dpi_y,omitempty"`
 	HasOCR      *bool     `json:"has_ocr,omitempty"`
 	Compression *string   `json:"compression,omitempty"`
+	DupRevisado bool      `json:"dup_revisado"`
+	Carpeta     *string   `json:"carpeta,omitempty"`
+}
+
+const (
+	ExportKindWorker    = "worker"
+	ExportKindDuplicate = "duplicate"
+)
+
+type ResultPageExport struct {
+	TaskID           string
+	Filename         string
+	FilePath         string
+	Pagina           int
+	EsRotado         bool
+	ConfRotacion     *float64
+	EsInclinado      bool
+	ConfInclinacion  *float64
+	TieneCorte       bool
+	ConfCorte        *float64
+	EsIlegible       bool
+	ConfLegibilidad  *float64
+	EsBlanco         bool
+	EsBlancoDudoso   bool
+	ConfBlanco       *float64
+	Fallo            bool
+	TiempoInferencia *float64
+}
+
+type ResultDuplicateExport struct {
+	TaskID    string
+	Filename  string
+	FilePath  string
+	Pagina1   *int
+	Pagina2   *int
+	Similitud *float64
+}
+
+// ExtractCarpeta obtiene el nombre de la carpeta padre inmediata (número de caja)
+// a partir de file_path. Normaliza separadores, salta un segmento .zip intermedio
+// y trunca a 50 caracteres para ajustarse a result_file.carpeta.
+func ExtractCarpeta(filePath string) *string {
+	norm := strings.TrimSpace(strings.ReplaceAll(filePath, `\`, "/"))
+	norm = strings.TrimRight(norm, "/")
+	if norm == "" {
+		return nil
+	}
+	lastSlash := strings.LastIndex(norm, "/")
+	if lastSlash <= 0 {
+		return nil
+	}
+	dir := strings.TrimRight(norm[:lastSlash], "/")
+	if dir == "" {
+		return nil
+	}
+	seg := dir
+	if idx := strings.LastIndex(dir, "/"); idx >= 0 {
+		seg = dir[idx+1:]
+	}
+	if strings.HasSuffix(strings.ToLower(seg), ".zip") {
+		if idx := strings.LastIndex(dir, "/"); idx > 0 {
+			parent := strings.TrimRight(dir[:idx], "/")
+			seg = parent
+			if pIdx := strings.LastIndex(parent, "/"); pIdx >= 0 {
+				seg = parent[pIdx+1:]
+			}
+		} else {
+			seg = strings.TrimSuffix(seg, seg[len(seg)-4:])
+		}
+	}
+	seg = strings.TrimSpace(seg)
+	if seg == "" || strings.HasSuffix(seg, ":") {
+		return nil
+	}
+	runes := []rune(seg)
+	if len(runes) > 50 {
+		seg = string(runes[:50])
+	}
+	return &seg
 }
 
 type FileReportRow struct {
@@ -847,11 +926,13 @@ func (s *Store) UpdateResultFilesDir(ctx context.Context, taskID, dirPath string
 		return nil
 	}
 	dirPath = strings.TrimRight(dirPath, "/\\")
+	carpeta := ExtractCarpeta(dirPath + "/_")
 	_, err := s.pool.Exec(ctx, `
 		UPDATE result_file
-		SET file_path = $1 || '/' || filename
+		SET file_path = $1 || '/' || filename,
+		    carpeta = COALESCE(carpeta, $3)
 		WHERE task_id = $2
-	`, dirPath, taskID)
+	`, dirPath, taskID, carpeta)
 	return err
 }
 
@@ -904,7 +985,7 @@ func (s *Store) ListFileReportRows(
 		whereClause = " WHERE " + strings.Join(where, " AND ")
 	}
 
-	// Consulta archivos registrados en result_file + fallback para tareas históricas sin result_file
+	// Consulta archivos registrados en result_file agregando alertas desde result_page y result_duplicate.
 	query := `
 		WITH filtered_tasks AS (
 			SELECT r.id AS result_id,
@@ -920,25 +1001,26 @@ func (s *Store) ListFileReportRows(
 			LEFT JOIN result_status rs ON rs.result_id = r.id
 			` + whereClause + `
 		),
-		item_alerts AS (
-			SELECT ri.task_id, item.fname,
-			       COUNT(*) FILTER (
-			           WHERE (CASE WHEN item.class IN ('inclinado', 'rotado', 'con corte de informacion', 'no legible')
-			                       THEN item.confidence >= 80.0 ELSE false END)
-			              OR item.class IN ('en blanco', 'dudosa')
-			              OR ri.data ? 'similitud'
-			       )::int AS alerts_count,
-			       COUNT(DISTINCT item.page)::int AS distinct_pages
-			FROM result_item ri
-			JOIN filtered_tasks ft ON ft.task_id = ri.task_id
-			CROSS JOIN LATERAL (
-			    SELECT LOWER(COALESCE(ri.data->>'nombre_archivo', ri.data->>'filename', '')) AS fname,
-			           ri.data->>'nombre_clase' AS class,
-			           ri.data->>'pagina' AS page,
-			           COALESCE(NULLIF(regexp_replace(COALESCE(ri.data->>'confianza', '0'),
-			                                          '[^0-9.]', '', 'g'), '')::double precision, 0) AS confidence
-			) item
-			GROUP BY ri.task_id, item.fname
+		page_alerts AS (
+			SELECT rp.result_file_id,
+			       SUM(
+			           (CASE WHEN rp.es_rotado AND rp.conf_rotacion >= 80.0 THEN 1 ELSE 0 END) +
+			           (CASE WHEN rp.es_inclinado AND rp.conf_inclinacion >= 80.0 THEN 1 ELSE 0 END) +
+			           (CASE WHEN rp.tiene_corte AND rp.conf_corte >= 80.0 THEN 1 ELSE 0 END) +
+			           (CASE WHEN rp.es_ilegible AND rp.conf_legibilidad >= 80.0 THEN 1 ELSE 0 END) +
+			           (CASE WHEN rp.es_blanco OR rp.es_blanco_dudoso THEN 1 ELSE 0 END)
+			       )::int AS alerts_count
+			FROM result_page rp
+			JOIN result_file rf ON rf.id = rp.result_file_id
+			JOIN filtered_tasks ft ON ft.result_id = rf.result_id
+			GROUP BY rp.result_file_id
+		),
+		dup_alerts AS (
+			SELECT rd.result_file_id, COUNT(*)::int AS alerts_count
+			FROM result_duplicate rd
+			JOIN result_file rf ON rf.id = rd.result_file_id
+			JOIN filtered_tasks ft ON ft.result_id = rf.result_id
+			GROUP BY rd.result_file_id
 		)
 		SELECT ft.user_id,
 		       ft.username,
@@ -951,31 +1033,12 @@ func (s *Store) ListFileReportRows(
 		       ft.status,
 		       rf.pages,
 		       rf.size_bytes,
-		       COALESCE(ia.alerts_count, 0) AS alerts_count,
+		       COALESCE(pa.alerts_count, 0) + COALESCE(da.alerts_count, 0) AS alerts_count,
 		       rf.created_at AS processed_at
 		FROM filtered_tasks ft
 		JOIN result_file rf ON rf.result_id = ft.result_id
-		LEFT JOIN item_alerts ia ON ia.task_id = ft.task_id AND ia.fname = LOWER(rf.filename)
-
-		UNION ALL
-
-		SELECT ft.user_id,
-		       ft.username,
-		       ft.user_role,
-		       ft.task_id,
-		       COALESCE(NULLIF(ia.fname, ''), ft.task_id) AS filename,
-		       '' AS file_path,
-		       'api' AS source,
-		       ft.models,
-		       ft.status,
-		       COALESCE(ia.distinct_pages, 0) AS pages,
-		       0::bigint AS size_bytes,
-		       COALESCE(ia.alerts_count, 0) AS alerts_count,
-		       ft.task_created_at AS processed_at
-		FROM filtered_tasks ft
-		LEFT JOIN item_alerts ia ON ia.task_id = ft.task_id
-		WHERE NOT EXISTS (SELECT 1 FROM result_file rf WHERE rf.result_id = ft.result_id)
-
+		LEFT JOIN page_alerts pa ON pa.result_file_id = rf.id
+		LEFT JOIN dup_alerts da ON da.result_file_id = rf.id
 		ORDER BY processed_at DESC, task_id ASC, filename ASC
 	`
 

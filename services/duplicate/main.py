@@ -22,14 +22,7 @@ def process_file(task_id, folder_path, progress):
         database_service.update_result_status(task_id, total_files_processed=index, current_file=foldername, last_updated=datetime.now())
 
         _, report = find_duplicate_pages(image_paths)
-        if report:
-            report = [{'task_id': task_id, 'filename': foldername, **item} for item in report]
-            database_service.save_result_items(task_id, report)
-        else:
-            database_service.save_result_item(
-                task_id,
-                {'task_id': task_id, 'filename': foldername, 'message': 'No se encontraron duplicados.'},
-            )
+        database_service.save_file_duplicates(task_id, foldername, report)
 
     status = database_service.get_result_status(task_id)
     if status['total_files_processed'] == status['total_files']:
