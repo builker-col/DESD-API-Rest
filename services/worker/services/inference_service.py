@@ -1,5 +1,4 @@
 from concurrent.futures import ThreadPoolExecutor
-import os
 import time
 from typing import Dict, List, Tuple
 
@@ -10,18 +9,8 @@ from openvino import Core
 
 from config import Config
 from services.blank_detector import BlankCascadeRunner
+from utils.cpu_budget import threads_per_model
 from utils.preprocess_image import preprocess_array
-
-
-def _default_threads_per_model(num_models: int) -> int:
-    env_val = os.getenv('INFERENCE_NUM_THREADS')
-    if env_val:
-        try:
-            return max(1, int(env_val))
-        except ValueError:
-            pass
-    cpus = os.cpu_count() or 4
-    return max(1, cpus // max(1, num_models))
 
 
 class _SingleModelRunner:
@@ -75,7 +64,7 @@ class InferenceService:
         cpu_info = cpuinfo.get_cpu_info()
         self.is_intel_cpu = 'Intel' in cpu_info.get('brand_raw', '')
         ie = Core() if self.is_intel_cpu else None
-        num_threads = _default_threads_per_model(len(Config.MODELS))
+        num_threads = threads_per_model(len(Config.MODELS))
 
         self.runners: Dict[str, _SingleModelRunner | BlankCascadeRunner] = {}
         for name, spec in Config.MODELS.items():

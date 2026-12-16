@@ -48,7 +48,6 @@ Si una imagen falta o está corrupta, el worker limpia el archivo y responde `ba
 | `ENABLED_MODELS` | `cude,rode,legibility,tilde,blanco` | Modelos a cargar en memoria |
 | `MODEL_BLANCO_DIR` | `/models/blanco` | Carpeta del paquete del modelo `blanco` (`modelo.json`, `xgboost.json`, `mobilenet.onnx`) |
 | `MODEL_BLANCO_ENGINE` | `cascada` | Motor de inferencia para `blanco` (`cascada`, `xgboost` o `mobilenet`) |
-| `INFERENCE_NUM_THREADS` | `cpus // num_models` | Hilos de cómputo por modelo |
 | `WORKER_PREFETCH_THREADS` | `2` | Hilos dedicados a lectura y preprocesamiento |
 | `WORKER_DB_BATCH_SIZE` | `8` | Máximo de páginas por transacción |
 | `WORKER_DB_FLUSH_WINDOW_MS` | `15` | Ventana máxima (ms) antes de hacer commit |
