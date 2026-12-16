@@ -47,6 +47,7 @@ func (s *Server) Routes() http.Handler {
 	// User
 	mux.HandleFunc("POST /api/v1/user", s.handleUserCreate)
 	mux.HandleFunc("GET /api/v1/user", s.requireAuth(s.handleUserGet))
+	mux.HandleFunc("GET /api/v1/user/models", s.requireAuth(s.handleUserModels))
 	mux.HandleFunc("PUT /api/v1/user", s.requireAuth(s.handleUserUpdate))
 	mux.HandleFunc("PUT /api/v1/user/password", s.requireAuth(s.handleUserChangePassword))
 	mux.HandleFunc("DELETE /api/v1/user", s.requireAuth(s.handleUserDelete))
@@ -77,6 +78,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/admin/user", s.requireAdmin(s.handleAdminUserList))
 	mux.HandleFunc("GET /api/v1/admin/user/{user_id}", s.requireAdmin(s.handleAdminUserGet))
 	mux.HandleFunc("POST /api/v1/admin/user", s.requireAdmin(s.handleAdminUserCreate))
+	mux.HandleFunc("POST /api/v1/admin/user/bulk", s.requireAdmin(s.audit("users_bulk_created", s.handleAdminUserBulkCreate)))
 	mux.HandleFunc("PUT /api/v1/admin/user/{user_id}", s.requireAdmin(s.audit("user_updated", s.handleAdminUserUpdate)))
 	mux.HandleFunc("PUT /api/v1/admin/user/{user_id}/password", s.requireAdmin(s.handleAdminUserChangePassword))
 	mux.HandleFunc("DELETE /api/v1/admin/user/{user_id}", s.requireAdmin(s.handleAdminUserDelete))
@@ -106,9 +108,13 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/v1/admin/empresas", s.requireAdmin(s.handleAdminEmpresaList))
 	mux.HandleFunc("POST /api/v1/admin/empresas", s.requireAdmin(s.audit("empresa_created", s.handleAdminEmpresaCreate)))
 	mux.HandleFunc("PUT /api/v1/admin/empresas/{empresa_id}", s.requireAdmin(s.audit("empresa_updated", s.handleAdminEmpresaUpdate)))
+	mux.HandleFunc("PUT /api/v1/admin/empresas/{empresa_id}/default", s.requireAdmin(s.audit("empresa_default_changed", s.handleAdminEmpresaDefault)))
+	mux.HandleFunc("DELETE /api/v1/admin/empresas/{empresa_id}", s.requireAdmin(s.audit("empresa_deleted", s.handleAdminEmpresaDelete)))
 	mux.HandleFunc("GET /api/v1/admin/empresas/{empresa_id}/users", s.requireAdmin(s.handleAdminEmpresaMembers))
 	mux.HandleFunc("PUT /api/v1/admin/empresas/{empresa_id}/users/{user_id}", s.requireAdmin(s.audit("empresa_member_updated", s.handleAdminEmpresaMemberSet)))
 	mux.HandleFunc("DELETE /api/v1/admin/empresas/{empresa_id}/users/{user_id}", s.requireAdmin(s.audit("empresa_member_removed", s.handleAdminEmpresaMemberRemove)))
+
+	mux.HandleFunc("POST /api/v1/admin/empresas/members/bulk", s.requireAdmin(s.handleAdminMembershipBulk))
 
 	return s.withCORSAndIP(mux)
 }

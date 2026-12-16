@@ -55,6 +55,8 @@ type Store interface {
 	ListEmpresas(ctx context.Context) ([]db.Empresa, error)
 	CreateEmpresa(ctx context.Context, codigo, nombre string, isActive bool) (*db.Empresa, error)
 	UpdateEmpresa(ctx context.Context, id int, codigo, nombre *string, isActive *bool) (*db.Empresa, error)
+	SetDefaultEmpresa(ctx context.Context, id int) (bool, error)
+	DeleteEmpresa(ctx context.Context, id int) (bool, error)
 	ListEmpresaMembers(ctx context.Context, empresaID int) ([]db.EmpresaMember, error)
 	SetEmpresaMember(ctx context.Context, empresaID, userID int, role string, isActive *bool) (*db.EmpresaMember, error)
 	RemoveEmpresaMember(ctx context.Context, empresaID, userID int) (bool, error)

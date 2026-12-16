@@ -8,7 +8,8 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// DefaultEmpresaCode identifica el proyecto que recibe los resultados sin
+// DefaultEmpresaCode es el código del proyecto por defecto inicial; el vigente
+// se marca con is_default. Recibe los resultados sin
 // proyecto explícito ni membresía única.
 const DefaultEmpresaCode = "DEFAULT"
 
@@ -31,7 +32,7 @@ const pgEmpresaImplicit = `
 	SELECT COALESCE(
 	    (SELECT MIN(m.empresa_id) FROM empresa_usuario m JOIN empresa e ON e.id = m.empresa_id
 	     WHERE m.user_id = $1 AND m.is_active AND e.is_active HAVING COUNT(*) = 1),
-	    (SELECT id FROM empresa WHERE codigo_visible = $2))`
+	    (SELECT id FROM empresa WHERE is_default))`
 
 const sqlServerEmpresaAllowed = `
 	SELECT e.id FROM dbo.empresa e
@@ -44,7 +45,7 @@ const sqlServerEmpresaImplicit = `
 	SELECT COALESCE(
 	    (SELECT MIN(m.empresa_id) FROM dbo.empresa_usuario m JOIN dbo.empresa e ON e.id = m.empresa_id
 	     WHERE m.user_id = @p1 AND m.is_active = 1 AND e.is_active = 1 HAVING COUNT(*) = 1),
-	    (SELECT id FROM dbo.empresa WHERE codigo_visible = @p2))`
+	    (SELECT id FROM dbo.empresa WHERE is_default = 1))`
 
 // resolveEmpresa devuelve el proyecto de una tarea nueva. requested <= 0 pide
 // la resolución implícita.
@@ -58,11 +59,11 @@ func (s *Store) resolveEmpresa(ctx context.Context, tx pgx.Tx, userID, requested
 		return id, err
 	}
 	var id *int
-	if err := tx.QueryRow(ctx, pgEmpresaImplicit, userID, DefaultEmpresaCode).Scan(&id); err != nil {
+	if err := tx.QueryRow(ctx, pgEmpresaImplicit, userID).Scan(&id); err != nil {
 		return 0, err
 	}
 	if id == nil {
-		return 0, errors.New("no existe el proyecto por defecto (empresa " + DefaultEmpresaCode + ")")
+		return 0, errors.New("no existe el proyecto por defecto")
 	}
 	return *id, nil
 }
@@ -77,11 +78,11 @@ func (s *SQLServerStore) resolveEmpresa(ctx context.Context, tx *sql.Tx, userID,
 		return id, err
 	}
 	var id sql.NullInt64
-	if err := tx.QueryRowContext(ctx, sqlServerEmpresaImplicit, userID, DefaultEmpresaCode).Scan(&id); err != nil {
+	if err := tx.QueryRowContext(ctx, sqlServerEmpresaImplicit, userID).Scan(&id); err != nil {
 		return 0, err
 	}
 	if !id.Valid {
-		return 0, errors.New("no existe el proyecto por defecto (empresa " + DefaultEmpresaCode + ")")
+		return 0, errors.New("no existe el proyecto por defecto")
 	}
 	return int(id.Int64), nil
 }
@@ -92,6 +93,8 @@ type Empresa struct {
 	Codigo   string `json:"codigo_visible"`
 	Nombre   string `json:"nombre"`
 	IsActive bool   `json:"is_active"`
+	// IsDefault marca el proyecto que recibe las cargas sin proyecto.
+	IsDefault bool `json:"is_default"`
 	// Modelos que el proyecto puede usar.
 	Modelos []string `json:"modelos"`
 }
@@ -111,7 +114,7 @@ func scanEmpresas(next func() bool, scan func(...any) error, rowsErr func() erro
 	empresas := []Empresa{}
 	for next() {
 		var e Empresa
-		if err := scan(&e.ID, &e.Codigo, &e.Nombre, &e.IsActive); err != nil {
+		if err := scan(&e.ID, &e.Codigo, &e.Nombre, &e.IsActive, &e.IsDefault); err != nil {
 			return nil, err
 		}
 		empresas = append(empresas, e)
@@ -137,7 +140,7 @@ func scanMembers(next func() bool, scan func(...any) error, rowsErr func() error
 // subir un lote: todos para un administrador, sus membresías activas para el resto.
 func (s *Store) ListUserEmpresas(ctx context.Context, userID int) ([]Empresa, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT e.id, e.codigo_visible, e.nombre, e.is_active FROM empresa e
+		SELECT e.id, e.codigo_visible, e.nombre, e.is_active, e.is_default FROM empresa e
 		WHERE e.is_active
 		  AND (EXISTS (SELECT 1 FROM "user" u WHERE u.id = $1 AND (u.is_admin OR u.role = 'admin'))
 		       OR EXISTS (SELECT 1 FROM empresa_usuario m
@@ -155,7 +158,7 @@ func (s *Store) ListUserEmpresas(ctx context.Context, userID int) ([]Empresa, er
 }
 
 func (s *Store) ListEmpresas(ctx context.Context) ([]Empresa, error) {
-	rows, err := s.pool.Query(ctx, `SELECT id, codigo_visible, nombre, is_active FROM empresa ORDER BY nombre, id`)
+	rows, err := s.pool.Query(ctx, `SELECT id, codigo_visible, nombre, is_active, is_default FROM empresa ORDER BY nombre, id`)
 	if err != nil {
 		return nil, err
 	}
@@ -171,8 +174,8 @@ func (s *Store) CreateEmpresa(ctx context.Context, codigo, nombre string, isActi
 	var e Empresa
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO empresa (codigo_visible, nombre, is_active) VALUES ($1, $2, $3)
-		RETURNING id, codigo_visible, nombre, is_active
-	`, codigo, nombre, isActive).Scan(&e.ID, &e.Codigo, &e.Nombre, &e.IsActive)
+		RETURNING id, codigo_visible, nombre, is_active, is_default
+	`, codigo, nombre, isActive).Scan(&e.ID, &e.Codigo, &e.Nombre, &e.IsActive, &e.IsDefault)
 	e.Modelos = []string{}
 	return &e, err
 }
@@ -184,8 +187,8 @@ func (s *Store) UpdateEmpresa(ctx context.Context, id int, codigo, nombre *strin
 		UPDATE empresa SET codigo_visible = COALESCE($2, codigo_visible), nombre = COALESCE($3, nombre),
 		                   is_active = COALESCE($4, is_active)
 		WHERE id = $1
-		RETURNING id, codigo_visible, nombre, is_active
-	`, id, codigo, nombre, isActive).Scan(&e.ID, &e.Codigo, &e.Nombre, &e.IsActive)
+		RETURNING id, codigo_visible, nombre, is_active, is_default
+	`, id, codigo, nombre, isActive).Scan(&e.ID, &e.Codigo, &e.Nombre, &e.IsActive, &e.IsDefault)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -245,7 +248,7 @@ func (s *Store) RemoveEmpresaMember(ctx context.Context, empresaID, userID int) 
 
 func (s *SQLServerStore) ListUserEmpresas(ctx context.Context, userID int) ([]Empresa, error) {
 	rows, err := s.pool.QueryContext(ctx, `
-		SELECT e.id, e.codigo_visible, e.nombre, e.is_active FROM dbo.empresa e
+		SELECT e.id, e.codigo_visible, e.nombre, e.is_active, e.is_default FROM dbo.empresa e
 		WHERE e.is_active = 1
 		  AND (EXISTS (SELECT 1 FROM dbo.[user] u WHERE u.id = @p1 AND (u.is_admin = 1 OR u.role = 'admin'))
 		       OR EXISTS (SELECT 1 FROM dbo.empresa_usuario m
@@ -263,7 +266,7 @@ func (s *SQLServerStore) ListUserEmpresas(ctx context.Context, userID int) ([]Em
 }
 
 func (s *SQLServerStore) ListEmpresas(ctx context.Context) ([]Empresa, error) {
-	rows, err := s.pool.QueryContext(ctx, `SELECT id, codigo_visible, nombre, is_active FROM dbo.empresa ORDER BY nombre, id`)
+	rows, err := s.pool.QueryContext(ctx, `SELECT id, codigo_visible, nombre, is_active, is_default FROM dbo.empresa ORDER BY nombre, id`)
 	if err != nil {
 		return nil, err
 	}
@@ -279,9 +282,9 @@ func (s *SQLServerStore) CreateEmpresa(ctx context.Context, codigo, nombre strin
 	var e Empresa
 	err := s.pool.QueryRowContext(ctx, `
 		INSERT INTO dbo.empresa (codigo_visible, nombre, is_active)
-		OUTPUT INSERTED.id, INSERTED.codigo_visible, INSERTED.nombre, INSERTED.is_active
+		OUTPUT INSERTED.id, INSERTED.codigo_visible, INSERTED.nombre, INSERTED.is_active, INSERTED.is_default
 		VALUES (@p1, @p2, @p3)
-	`, codigo, nombre, isActive).Scan(&e.ID, &e.Codigo, &e.Nombre, &e.IsActive)
+	`, codigo, nombre, isActive).Scan(&e.ID, &e.Codigo, &e.Nombre, &e.IsActive, &e.IsDefault)
 	e.Modelos = []string{}
 	return &e, err
 }
@@ -291,9 +294,9 @@ func (s *SQLServerStore) UpdateEmpresa(ctx context.Context, id int, codigo, nomb
 	err := s.pool.QueryRowContext(ctx, `
 		UPDATE dbo.empresa SET codigo_visible = COALESCE(@p2, codigo_visible), nombre = COALESCE(@p3, nombre),
 		                       is_active = COALESCE(@p4, is_active)
-		OUTPUT INSERTED.id, INSERTED.codigo_visible, INSERTED.nombre, INSERTED.is_active
+		OUTPUT INSERTED.id, INSERTED.codigo_visible, INSERTED.nombre, INSERTED.is_active, INSERTED.is_default
 		WHERE id = @p1
-	`, id, codigo, nombre, isActive).Scan(&e.ID, &e.Codigo, &e.Nombre, &e.IsActive)
+	`, id, codigo, nombre, isActive).Scan(&e.ID, &e.Codigo, &e.Nombre, &e.IsActive, &e.IsDefault)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

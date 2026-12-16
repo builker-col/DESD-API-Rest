@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"encoding/json"
+	"errors"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strconv"
@@ -18,6 +20,36 @@ func (s *Server) handleUserEmpresas(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, empresas)
+}
+
+// handleUserModels devuelve los modelos que el usuario puede llegar a ejecutar:
+// los de sus proyectos y, si no tiene exactamente uno, los del proyecto por
+// defecto, que es el que recibe sus cargas automáticas.
+func (s *Server) handleUserModels(w http.ResponseWriter, r *http.Request) {
+	empresas, err := s.store.ListUserEmpresas(r.Context(), currentUser(r).ID)
+	if err == nil && len(empresas) != 1 {
+		var all []db.Empresa
+		all, err = s.store.ListEmpresas(r.Context())
+		for _, empresa := range all {
+			if empresa.IsDefault {
+				empresas = append(empresas, empresa)
+			}
+		}
+	}
+	if err != nil {
+		slog.Error("no se pudieron consultar los modelos del usuario", "user_id", currentUser(r).ID, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "No se pudieron consultar los modelos.")
+		return
+	}
+	models := []string{}
+	for _, empresa := range empresas {
+		for _, model := range empresa.Modelos {
+			if !slices.Contains(models, model) {
+				models = append(models, model)
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"modelos": models})
 }
 
 func (s *Server) handleAdminEmpresaList(w http.ResponseWriter, r *http.Request) {
@@ -79,7 +111,7 @@ func (s *Server) handleAdminEmpresaUpdate(w http.ResponseWriter, r *http.Request
 	}
 	empresa, err := s.store.UpdateEmpresa(r.Context(), id, body.Codigo, body.Nombre, body.IsActive)
 	if err != nil {
-		writeJSONError(w, http.StatusConflict, "Empresa could not be updated (codigo_visible may already exist)")
+		writeJSONError(w, http.StatusConflict, "No se pudo actualizar: el código ya existe o se intentó desactivar el proyecto por defecto.")
 		return
 	}
 	if empresa == nil {
@@ -87,6 +119,48 @@ func (s *Server) handleAdminEmpresaUpdate(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, empresa)
+}
+
+// handleAdminEmpresaDefault cambia cuál es el proyecto por defecto.
+func (s *Server) handleAdminEmpresaDefault(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r, "empresa_id")
+	if !ok {
+		return
+	}
+	activityTarget(r, strconv.Itoa(id))
+	found, err := s.store.SetDefaultEmpresa(r.Context(), id)
+	switch {
+	case err != nil:
+		slog.Error("no se pudo cambiar el proyecto por defecto", "empresa_id", id, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "No se pudo cambiar el proyecto por defecto.")
+	case !found:
+		writeJSONError(w, http.StatusNotFound, "Empresa not found")
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+// handleAdminEmpresaDelete borra un proyecto que aún no tiene procesamientos.
+func (s *Server) handleAdminEmpresaDelete(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r, "empresa_id")
+	if !ok {
+		return
+	}
+	activityTarget(r, strconv.Itoa(id))
+	found, err := s.store.DeleteEmpresa(r.Context(), id)
+	switch {
+	case errors.Is(err, db.ErrEmpresaDefault):
+		writeJSONError(w, http.StatusConflict, "El proyecto por defecto no se puede eliminar.")
+	case errors.Is(err, db.ErrEmpresaHasResults):
+		writeJSONError(w, http.StatusConflict, "El proyecto tiene procesamientos (cuentan también los eliminados) y no se puede borrar. Puedes desactivarlo.")
+	case err != nil:
+		slog.Error("no se pudo eliminar el proyecto", "empresa_id", id, "error", err)
+		writeJSONError(w, http.StatusInternalServerError, "No se pudo eliminar el proyecto.")
+	case !found:
+		writeJSONError(w, http.StatusNotFound, "Empresa not found")
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
 }
 
 func (s *Server) handleAdminEmpresaMembers(w http.ResponseWriter, r *http.Request) {

@@ -191,11 +191,70 @@ Los eventos con `event_source: "PROCESSING"` los escriben los workers (`page_fai
 | `metadata_csv_requested` | Solicitud de exportación CSV de metadatos | ID de tarea |
 | `excel_requested` | Solicitud del reporte Excel | Omitido |
 | `task_deleted` | Solicitud de eliminación de una tarea desde la ruta de usuario o de administración | ID de tarea |
+| `users_bulk_created` | Carga masiva de usuarios | Cantidad de usuarios creados |
 | `user_updated` / `user_role_changed` | Actualización por un administrador o cambio efectivo de rol | ID del usuario actualizado |
 | `empresa_created` / `empresa_updated` | Creación o actualización de un proyecto | ID del proyecto |
+| `empresa_default_changed` | Cambio del proyecto por defecto | ID del proyecto |
+| `empresa_deleted` | Eliminación de un proyecto | ID del proyecto |
 | `empresa_member_updated` / `empresa_member_removed` | Alta, cambio o baja de una membresía | ID del usuario |
 
 Las operaciones protegidas se registran cuando llegan al controlador tras comprobar la autenticación y el rol de la ruta. El campo `http_status` permite distinguir el resultado de cada solicitud. La bitácora guarda el ID y nombre que tenía el autor al realizar la acción, incluso si luego cambia o se elimina su cuenta. Los eventos se registran desde que arranca la API con esta función. Las estadísticas pueden incluir lotes anteriores. Si falla la escritura de un evento, el error queda en el log de la API y se conserva la respuesta original.
+
+---
+
+### Cargas masivas *(rol `admin`)*
+
+Cada elemento tiene su propio resultado, en el mismo orden de la petición. La respuesta es `200` aunque algunas filas fallen.
+
+#### `POST /api/v1/admin/user/bulk`
+
+Hasta 200 usuarios por petición. `role` (`user` por defecto) e `is_active` (`true`) son opcionales. Un usuario que ya existe no se modifica.
+
+```json
+{ "users": [ { "username": "1000000001", "password": "Cambiar123*", "role": "user", "is_active": true } ] }
+```
+
+```json
+{ "results": [ { "username": "1000000001", "id": 12, "status": "created" } ] }
+```
+
+`status`: `created`, `exists` o `error` (con `message`).
+
+#### `POST /api/v1/admin/empresas/members/bulk`
+
+Hasta 500 operaciones por petición. `action` es `add` o `remove`; quitar una membresía que no existe devuelve `ok`.
+
+```json
+{ "operations": [ { "empresa_id": 1, "user_id": 12, "action": "add" } ] }
+```
+
+```json
+{ "results": [ { "empresa_id": 1, "user_id": 12, "status": "ok" } ] }
+```
+
+---
+
+### Modelos disponibles para el usuario
+
+#### `GET /api/v1/user/models`
+
+Unión de los modelos de sus proyectos; si no tiene exactamente uno, incluye los del proyecto por defecto. La app lo usa para ocultar las secciones que el usuario no puede usar. Respuesta: `{"modelos": ["rode", "dude"]}`.
+
+---
+
+### Proyecto por defecto *(rol `admin`)*
+
+#### `PUT /api/v1/admin/empresas/{empresa_id}/default`
+
+Recibe las cargas sin proyecto explícito de quien no tiene exactamente uno. Solo hay uno (`is_default`), siempre activo y no se puede eliminar. Responde `204` o `404`.
+
+---
+
+### Eliminar un proyecto *(rol `admin`)*
+
+#### `DELETE /api/v1/admin/empresas/{empresa_id}`
+
+Borra el proyecto, sus membresías y sus modelos. Responde `204`, `404` si no existe o `409` si es el proyecto por defecto o ya tiene procesamientos (en ese caso, desactívalo).
 
 ---
 
