@@ -1,0 +1,37 @@
+# PostgreSQL de desarrollo. Uso:
+#   docker compose -f docker-compose.yml -f docker-compose.postgres.local.yml up -d --build
+x-postgres-uri: &postgres-uri "postgresql://desd:${POSTGRES_LOCAL_PASSWORD:-desd_local}@postgres:5432/desd?sslmode=disable"
+
+services:
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: desd
+      POSTGRES_PASSWORD: "${POSTGRES_LOCAL_PASSWORD:-desd_local}"
+      POSTGRES_DB: desd
+    volumes:
+      - postgres-local-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "desd", "-d", "desd"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  api:
+    environment:
+      POSTGRES_URI: *postgres-uri
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  worker:
+    environment:
+      POSTGRES_URI: *postgres-uri
+
+  duplicate:
+    environment:
+      POSTGRES_URI: *postgres-uri
+
+volumes:
+  postgres-local-data:
