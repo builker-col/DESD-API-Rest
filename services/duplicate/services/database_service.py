@@ -7,16 +7,20 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import make_url
 
 from config import Config
+from services.db_retry import run_with_deadlock_retry
+from services.deleted_tasks import DeletedTaskCache
 from services.duplicate_rows import normalize_duplicate_pairs
 
 
 _SQLSERVER_UPSERT_DUPLICATE = text("""
-    IF NOT EXISTS (
-        SELECT 1 FROM dbo.result_duplicate WITH (UPDLOCK, HOLDLOCK)
-        WHERE result_file_id = :result_file_id AND pagina1 = :pagina1 AND pagina2 = :pagina2
-    )
+    BEGIN TRY
         INSERT INTO dbo.result_duplicate (result_file_id, pagina1, pagina2, similitud)
         VALUES (:result_file_id, :pagina1, :pagina2, :similitud);
+    END TRY
+    BEGIN CATCH
+        IF ERROR_NUMBER() NOT IN (2601, 2627) OR XACT_STATE() <> 1
+            THROW;
+    END CATCH
 """)
 
 
@@ -59,14 +63,40 @@ class DatabaseService:
             time.sleep(2)
 
         self.results_table = tables["result"]
+        self.has_deleted_at = "deleted_at" in self.results_table.c
+        self._deleted_tasks = DeletedTaskCache()
         self.result_status_table = tables["result_status"]
         self.result_duplicate_table = tables["result_duplicate"]
         self.result_file_table = tables["result_file"]
         self.activity_table = tables["activity_event"]
         self.user_table = tables["user"]
 
+    def is_task_deleted(self, task_id: Any) -> bool:
+        """Devuelve True si la tarea fue eliminada (soft o hard delete)."""
+        task_key = str(task_id or "")
+        if not task_key:
+            return False
+        if self._deleted_tasks.contains(task_key):
+            return True
+        results = self.results_table.c
+        cols = (results.id, results.deleted_at) if self.has_deleted_at else (results.id,)
+        with self.engine.connect() as connection:
+            row = connection.execute(
+                select(*cols).where(results.collection_id == task_key)
+            ).first()
+        if row is None:
+            return True
+        if self.has_deleted_at and row[1] is not None:
+            self._deleted_tasks.add(task_key)
+            return True
+        return False
+
     def _result_id(self, task_id: str):
-        return select(self.results_table.c.id).where(self.results_table.c.collection_id == task_id)
+        results = self.results_table.c
+        stmt = select(results.id).where(results.collection_id == task_id)
+        if self.has_deleted_at:
+            stmt = stmt.where(results.deleted_at.is_(None))
+        return stmt
 
     def _file_id(self, connection, result_id: int, filename: str) -> int | None:
         files = self.result_file_table.c
@@ -80,65 +110,78 @@ class DatabaseService:
         task_id: Any,
         *,
         filename: str = "",
+        file_id: int | None = None,
         error_code: str = "",
         message_id: str | None = None,
         attempt: int = 1,
     ) -> None:
         """Registra en la actividad un lote de duplicados que no se pudo procesar."""
         results, users = self.results_table.c, self.user_table.c
-        with self.engine.begin() as connection:
-            row = connection.execute(
-                select(results.id, users.id, users.username)
-                .join_from(self.results_table, self.user_table, results.user_id == users.id)
-                .where(results.collection_id == str(task_id))
-            ).first()
-            if row is None:
-                return
-            result_id, actor_id, actor_name = row
-            connection.execute(insert(self.activity_table).values(
-                actor_id=actor_id,
-                actor_name=actor_name,
-                action="document_failed",
-                target_id=str(task_id),
-                event_source="PROCESSING",
-                result_id=result_id,
-                result_file_id=self._file_id(connection, result_id, filename) if filename else None,
-                model_name="dude",
-                processing_stage="duplicate",
-                attempt_number=attempt,
-                message_id=message_id,
-                error_code=error_code[:64] or None,
-            ))
+        def _run() -> None:
+            with self.engine.begin() as connection:
+                query = (
+                    select(results.id, users.id, users.username)
+                    .join_from(self.results_table, self.user_table, results.user_id == users.id)
+                    .where(results.collection_id == str(task_id))
+                )
+                if self.has_deleted_at:
+                    query = query.where(results.deleted_at.is_(None))
+                row = connection.execute(query).first()
+                if row is None:
+                    return
+                result_id, actor_id, actor_name = row
+                connection.execute(insert(self.activity_table).values(
+                    actor_id=actor_id,
+                    actor_name=actor_name,
+                    action="document_failed",
+                    target_id=str(task_id),
+                    event_source="PROCESSING",
+                    result_id=result_id,
+                    result_file_id=file_id or (self._file_id(connection, result_id, filename) if filename else None),
+                    model_name="dude",
+                    processing_stage="duplicate",
+                    attempt_number=attempt,
+                    message_id=message_id,
+                    error_code=error_code[:64] or None,
+                ))
 
-    def save_file_duplicates(self, task_id: Any, filename: str, pairs: list[dict[str, Any]]) -> None:
+        run_with_deadlock_retry(_run)
+
+    def save_file_duplicates(
+        self, task_id: Any, filename: str, pairs: list[dict[str, Any]], *, file_id: int | None = None
+    ) -> None:
         """Guarda los pares duplicados de un archivo y marca dup_revisado = 1 en una transacción."""
         task_id_str = str(task_id)
-        with self.engine.begin() as connection:
-            result_id = connection.scalar(self._result_id(task_id_str))
-            if result_id is None:
-                print(f"[DatabaseService] No se encontró result con collection_id={task_id_str} al guardar duplicados.")
-                return
-            file_id = self._file_id(connection, result_id, filename)
-            if file_id is None:
-                print(f"[DatabaseService] No se encontró result_file para task={task_id_str} filename={filename}.")
-                return
+        def _run() -> None:
+            with self.engine.begin() as connection:
+                result_id = connection.scalar(self._result_id(task_id_str))
+                if result_id is None:
+                    print(f"[DatabaseService] No se encontró result con collection_id={task_id_str} al guardar duplicados.")
+                    return
+                # El nombre puede repetirse en el lote; solo se usa en tareas sin id.
+                resolved_id = file_id or self._file_id(connection, result_id, filename)
+                if resolved_id is None:
+                    print(f"[DatabaseService] No se encontró result_file para task={task_id_str} filename={filename}.")
+                    return
 
-            rows = normalize_duplicate_pairs(file_id, pairs)
-            if rows:
-                if self.sqlserver:
-                    for row in rows:
-                        connection.execute(_SQLSERVER_UPSERT_DUPLICATE, row)
-                else:
-                    stmt = pg_insert(self.result_duplicate_table).values(rows).on_conflict_do_nothing(
-                        index_elements=["result_file_id", "pagina1", "pagina2"]
-                    )
-                    connection.execute(stmt)
+                rows = normalize_duplicate_pairs(resolved_id, pairs)
+                if rows:
+                    if self.sqlserver:
+                        for row in rows:
+                            connection.execute(_SQLSERVER_UPSERT_DUPLICATE, row)
+                    else:
+                        stmt = pg_insert(self.result_duplicate_table).values(rows).on_conflict_do_nothing(
+                            index_elements=["result_file_id", "pagina1", "pagina2"]
+                        )
+                        connection.execute(stmt)
 
-            connection.execute(
-                update(self.result_file_table)
-                .where(self.result_file_table.c.id == file_id)
-                .values(dup_revisado=True)
-            )
+                connection.execute(
+                    update(self.result_file_table)
+                    .where(self.result_file_table.c.id == resolved_id)
+                    .values(dup_revisado=True)
+                )
+
+        run_with_deadlock_retry(_run)
 
     def update_result_status(self, result_id: Any, **kwargs: Any) -> None:
         """Actualiza campos de result_status a partir del identificador de la tarea."""
@@ -146,16 +189,19 @@ class DatabaseService:
         if self.sqlserver and isinstance(last_updated, datetime):
             kwargs["last_updated"] = last_updated.astimezone(timezone.utc).replace(tzinfo=None)
 
-        with self.engine.begin() as connection:
-            result_pk = connection.scalar(self._result_id(str(result_id)))
-            if result_pk is None:
-                print(f"[DatabaseService] No se encontró result con collection_id={result_id} para actualizar status.")
-                return
-            connection.execute(
-                update(self.result_status_table)
-                .where(self.result_status_table.c.result_id == result_pk)
-                .values(**kwargs)
-            )
+        def _run() -> None:
+            with self.engine.begin() as connection:
+                result_pk = connection.scalar(self._result_id(str(result_id)))
+                if result_pk is None:
+                    print(f"[DatabaseService] No se encontró result con collection_id={result_id} para actualizar status.")
+                    return
+                connection.execute(
+                    update(self.result_status_table)
+                    .where(self.result_status_table.c.result_id == result_pk)
+                    .values(**kwargs)
+                )
+
+        run_with_deadlock_retry(_run)
 
     def get_result_status(self, result_id: Any) -> dict[str, Any]:
         """Obtiene el estado asociado al identificador de la tarea."""

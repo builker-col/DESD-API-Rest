@@ -9,29 +9,27 @@ init_error_reporting("duplicate")
 
 from services import *
 from services import find_duplicate_pages
+from services.documents import list_documents
 
 
 def process_file(task_id, folder_path, progress):
     """Procesa el archivo usando el modelo correspondiente."""
-    foldernames = [name for name in os.listdir(folder_path) if os.path.isdir(os.path.join(folder_path, name))]
-    for index, foldername in enumerate(foldernames, start=1):
-        image_paths = [f'{folder_path}/{foldername}/{name}' for name in os.listdir(os.path.join(folder_path, foldername)) if name.endswith('.jpg')]
+    for index, (doc_dir, filename, file_id) in enumerate(list_documents(folder_path), start=1):
+        image_paths = [f'{doc_dir}/{name}' for name in os.listdir(doc_dir) if name.endswith('.jpg')]
         image_paths = sorted(image_paths, key=lambda x: int(x.split('_')[-1].split('.')[0]))
 
-        progress['filename'] = foldername
-        database_service.update_result_status(task_id, total_files_processed=index, current_file=foldername, last_updated=datetime.now())
+        progress['filename'] = filename
+        progress['file_id'] = file_id
+        database_service.update_result_status(task_id, total_files_processed=index, current_file=filename, last_updated=datetime.now())
 
         _, report = find_duplicate_pages(image_paths)
-        database_service.save_file_duplicates(task_id, foldername, report)
+        database_service.save_file_duplicates(task_id, filename, report, file_id=file_id)
 
     status = database_service.get_result_status(task_id)
     if status['total_files_processed'] == status['total_files']:
         database_service.update_result_status(task_id, status='COMPLETED', last_updated=datetime.now())
 
     # Eliminar la carpeta
-    for foldername in foldernames:
-        shutil.rmtree(os.path.join(folder_path, foldername))
-
     shutil.rmtree(folder_path)
 
 
@@ -43,10 +41,19 @@ def callback(ch, method, properties, body):
 
     progress = {'filename': ''}
     try:
+        if database_service.is_task_deleted(task_id):
+            print(f"[duplicate] Tarea {task_id} eliminada; descartando mensaje.", flush=True)
+            shutil.rmtree(folder_path, ignore_errors=True)
+            ch.basic_ack(delivery_tag=method.delivery_tag)
+            return
         database_service.update_result_status(task_id, status='RUNNING', last_updated=datetime.now())
         process_file(task_id, folder_path, progress)
         ch.basic_ack(delivery_tag=method.delivery_tag)
     except Exception as exc:
+        if not os.path.isdir(folder_path) and database_service.is_task_deleted(task_id):
+            print(f"[duplicate] Tarea {task_id} eliminada durante el proceso; descartando mensaje.", flush=True)
+            ch.basic_ack(delivery_tag=method.delivery_tag)
+            return
         print(f"[duplicate] Error procesando task={task_id}: {exc}", flush=True)
         capture(exc, stage='duplicate', task_id=task_id, filename=progress['filename'])
         try:
@@ -54,6 +61,7 @@ def callback(ch, method, properties, body):
             database_service.record_failure(
                 task_id,
                 filename=progress['filename'],
+                file_id=progress.get('file_id'),
                 error_code=type(exc).__name__,
                 message_id=properties.message_id,
                 attempt=2 if method.redelivered else 1,

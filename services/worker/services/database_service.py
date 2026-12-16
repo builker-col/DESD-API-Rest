@@ -7,11 +7,13 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Connection, make_url
 
 from config import Config
+from services.db_retry import run_with_deadlock_retry
+from services.deleted_tasks import DeletedTaskCache
 from services.page_row import build_result_page_row, merge_result_page_rows
 
 
 _SQLSERVER_UPSERT_PAGE = text("""
-    UPDATE dbo.result_page WITH (UPDLOCK, HOLDLOCK)
+    UPDATE dbo.result_page
     SET es_rotado = CASE WHEN :conf_rotacion IS NOT NULL THEN :es_rotado ELSE es_rotado END,
         conf_rotacion = COALESCE(:conf_rotacion, conf_rotacion),
         es_inclinado = CASE WHEN :conf_inclinacion IS NOT NULL THEN :es_inclinado ELSE es_inclinado END,
@@ -28,33 +30,69 @@ _SQLSERVER_UPSERT_PAGE = text("""
     WHERE result_file_id = :result_file_id AND pagina = :pagina;
 
     IF @@ROWCOUNT = 0
-        INSERT INTO dbo.result_page (
-            result_file_id, pagina,
-            es_rotado, conf_rotacion,
-            es_inclinado, conf_inclinacion,
-            tiene_corte, conf_corte,
-            es_ilegible, conf_legibilidad,
-            es_blanco, es_blanco_dudoso, conf_blanco,
-            fallo, tiempo_inferencia
-        ) VALUES (
-            :result_file_id, :pagina,
-            :es_rotado, :conf_rotacion,
-            :es_inclinado, :conf_inclinacion,
-            :tiene_corte, :conf_corte,
-            :es_ilegible, :conf_legibilidad,
-            :es_blanco, :es_blanco_dudoso, :conf_blanco,
-            :fallo, :tiempo_inferencia
-        );
+    BEGIN
+        BEGIN TRY
+            INSERT INTO dbo.result_page (
+                result_file_id, pagina,
+                es_rotado, conf_rotacion,
+                es_inclinado, conf_inclinacion,
+                tiene_corte, conf_corte,
+                es_ilegible, conf_legibilidad,
+                es_blanco, es_blanco_dudoso, conf_blanco,
+                fallo, tiempo_inferencia
+            ) VALUES (
+                :result_file_id, :pagina,
+                :es_rotado, :conf_rotacion,
+                :es_inclinado, :conf_inclinacion,
+                :tiene_corte, :conf_corte,
+                :es_ilegible, :conf_legibilidad,
+                :es_blanco, :es_blanco_dudoso, :conf_blanco,
+                :fallo, :tiempo_inferencia
+            );
+        END TRY
+        BEGIN CATCH
+            IF ERROR_NUMBER() IN (2601, 2627) AND XACT_STATE() = 1
+                UPDATE dbo.result_page
+                SET es_rotado = CASE WHEN :conf_rotacion IS NOT NULL THEN :es_rotado ELSE es_rotado END,
+                    conf_rotacion = COALESCE(:conf_rotacion, conf_rotacion),
+                    es_inclinado = CASE WHEN :conf_inclinacion IS NOT NULL THEN :es_inclinado ELSE es_inclinado END,
+                    conf_inclinacion = COALESCE(:conf_inclinacion, conf_inclinacion),
+                    tiene_corte = CASE WHEN :conf_corte IS NOT NULL THEN :tiene_corte ELSE tiene_corte END,
+                    conf_corte = COALESCE(:conf_corte, conf_corte),
+                    es_ilegible = CASE WHEN :conf_legibilidad IS NOT NULL THEN :es_ilegible ELSE es_ilegible END,
+                    conf_legibilidad = COALESCE(:conf_legibilidad, conf_legibilidad),
+                    es_blanco = CASE WHEN :conf_blanco IS NOT NULL THEN :es_blanco ELSE es_blanco END,
+                    es_blanco_dudoso = CASE WHEN :conf_blanco IS NOT NULL THEN :es_blanco_dudoso ELSE es_blanco_dudoso END,
+                    conf_blanco = COALESCE(:conf_blanco, conf_blanco),
+                    fallo = :fallo,
+                    tiempo_inferencia = COALESCE(:tiempo_inferencia, tiempo_inferencia)
+                WHERE result_file_id = :result_file_id AND pagina = :pagina;
+            ELSE
+                THROW;
+        END CATCH
+    END
 """)
 
 _SQLSERVER_MARK_PAGE_FAILED = text("""
-    UPDATE dbo.result_page WITH (UPDLOCK, HOLDLOCK)
+    UPDATE dbo.result_page
     SET fallo = 1
     WHERE result_file_id = :result_file_id AND pagina = :pagina;
 
     IF @@ROWCOUNT = 0
-        INSERT INTO dbo.result_page (result_file_id, pagina, fallo)
-        VALUES (:result_file_id, :pagina, 1);
+    BEGIN
+        BEGIN TRY
+            INSERT INTO dbo.result_page (result_file_id, pagina, fallo)
+            VALUES (:result_file_id, :pagina, 1);
+        END TRY
+        BEGIN CATCH
+            IF ERROR_NUMBER() IN (2601, 2627) AND XACT_STATE() = 1
+                UPDATE dbo.result_page
+                SET fallo = 1
+                WHERE result_file_id = :result_file_id AND pagina = :pagina;
+            ELSE
+                THROW;
+        END CATCH
+    END
 """)
 
 
@@ -98,6 +136,8 @@ class DatabaseService:
             time.sleep(2)
 
         self.results_table = tables["result"]
+        self.has_deleted_at = "deleted_at" in self.results_table.c
+        self._deleted_tasks = DeletedTaskCache()
         self.result_page_table = tables["result_page"]
         self.result_file_table = tables["result_file"]
         self.activity_table = tables["activity_event"]
@@ -108,6 +148,8 @@ class DatabaseService:
         files_processed = func.coalesce(columns.total_files_processed, 0)
         file_index = bindparam("max_file_idx")
         status = case(
+            # El API marca FAILED los lotes incompletos; el progreso no debe deshacerlo.
+            (columns.status == "FAILED", "FAILED"),
             (and_(columns.total_items_expected.is_not(None), processed >= columns.total_items_expected), "COMPLETED"),
             else_="RUNNING",
         )
@@ -134,10 +176,43 @@ class DatabaseService:
             return datetime.now(timezone.utc).replace(tzinfo=None)
         return datetime.now()
 
+    def is_task_cached_deleted(self, task_id: str) -> bool:
+        return self._deleted_tasks.contains(str(task_id or ""))
+
+    def is_task_deleted(self, task_id: str) -> bool:
+        """Devuelve True si la tarea fue eliminada (soft o hard delete) y cachea soft-deletes."""
+        task_key = str(task_id or "")
+        if not task_key:
+            return False
+        if self._deleted_tasks.contains(task_key):
+            return True
+        results = self.results_table.c
+        cols = (results.id, results.deleted_at) if self.has_deleted_at else (results.id,)
+        with self.engine.connect() as connection:
+            row = connection.execute(
+                select(*cols).where(results.collection_id == task_key)
+            ).first()
+        if row is None:
+            return True
+        if self.has_deleted_at and row[1] is not None:
+            self._deleted_tasks.add(task_key)
+            return True
+        return False
+
     def _get_result_pk(self, connection: Connection, task_id: str) -> int | None:
-        return connection.scalar(
-            select(self.results_table.c.id).where(self.results_table.c.collection_id == task_id)
-        )
+        if self._deleted_tasks.contains(task_id):
+            return None
+        results = self.results_table.c
+        cols = (results.id, results.deleted_at) if self.has_deleted_at else (results.id,)
+        row = connection.execute(
+            select(*cols).where(results.collection_id == task_id)
+        ).first()
+        if row is None:
+            return None
+        if self.has_deleted_at and row[1] is not None:
+            self._deleted_tasks.add(task_id)
+            return None
+        return row[0]
 
     def _get_file_pk(self, connection: Connection, result_pk: int, filename: str) -> int | None:
         """Resuelve el archivo por nombre para mensajes que no traen result_file_id."""
@@ -204,32 +279,37 @@ class DatabaseService:
         if not valid_records:
             return
 
-        with self.engine.begin() as connection:
-            result_ids = {task_id: self._get_result_pk(connection, task_id) for task_id in task_agg}
-            file_ids: dict[tuple[int, str], int | None] = {}
-            page_rows: list[dict[str, Any]] = []
+        def _run() -> None:
+            with self.engine.begin() as connection:
+                result_ids = {task_id: self._get_result_pk(connection, task_id) for task_id in task_agg}
+                file_ids: dict[tuple[int, str], int | None] = {}
+                page_rows: list[dict[str, Any]] = []
 
-            for record in valid_records:
-                task_id = str(record["task_id"])
-                result_pk = result_ids.get(task_id)
-                file_pk = record.get("result_file_id") or None
-                if file_pk is None and result_pk is not None:
-                    fname = record.get("current_file") or ""
-                    key = (result_pk, fname)
-                    if key not in file_ids:
-                        file_ids[key] = self._get_file_pk(connection, result_pk, fname)
-                    file_pk = file_ids[key]
-                if file_pk is not None and record.get("page") is not None:
-                    page_rows.append(build_result_page_row(file_pk, record["page"], record["predictions"]))
+                for record in valid_records:
+                    task_id = str(record["task_id"])
+                    result_pk = result_ids.get(task_id)
+                    if result_pk is None:
+                        continue
+                    file_pk = record.get("result_file_id") or None
+                    if file_pk is None:
+                        fname = record.get("current_file") or ""
+                        key = (result_pk, fname)
+                        if key not in file_ids:
+                            file_ids[key] = self._get_file_pk(connection, result_pk, fname)
+                        file_pk = file_ids[key]
+                    if file_pk is not None and record.get("page") is not None:
+                        page_rows.append(build_result_page_row(file_pk, record["page"], record["predictions"]))
 
-            self._upsert_pages(connection, page_rows)
+                self._upsert_pages(connection, page_rows)
 
-            updates = sorted((pk, task_id) for task_id, pk in result_ids.items() if pk is not None)
-            for result_pk, task_id in updates:
-                connection.execute(
-                    self.update_progress,
-                    {**task_agg[task_id], "updated_at": now, "result_pk": result_pk},
-                )
+                updates = sorted((pk, task_id) for task_id, pk in result_ids.items() if pk is not None)
+                for result_pk, task_id in updates:
+                    connection.execute(
+                        self.update_progress,
+                        {**task_agg[task_id], "updated_at": now, "result_pk": result_pk},
+                    )
+
+        run_with_deadlock_retry(_run)
 
     def record_failed_page(
         self,
@@ -250,60 +330,64 @@ class DatabaseService:
         if failed_items <= 0:
             return
         now = self._now()
-        with self.engine.begin() as connection:
-            result_pk = self._get_result_pk(connection, str(task_id))
-            if result_pk is None:
-                return
-            connection.execute(
-                self.update_failed_page,
-                {
-                    "added": failed_items,
-                    "max_file_idx": file_index or 0,
-                    "filename": current_file or "",
-                    "updated_at": now,
-                    "result_pk": result_pk,
-                },
-            )
-            results, users = self.results_table.c, self.user_table.c
-            actor_id, actor_name = connection.execute(
-                select(users.id, users.username)
-                .join_from(self.results_table, self.user_table, results.user_id == users.id)
-                .where(results.id == result_pk)
-            ).one()
-            if result_file_id is None and current_file:
-                result_file_id = self._get_file_pk(connection, result_pk, current_file)
-            if result_file_id is not None and page is not None:
-                if self.sqlserver:
-                    connection.execute(
-                        _SQLSERVER_MARK_PAGE_FAILED,
-                        {"result_file_id": int(result_file_id), "pagina": int(page)},
-                    )
-                else:
-                    stmt = pg_insert(self.result_page_table).values(
-                        result_file_id=int(result_file_id), pagina=int(page), fallo=True
-                    ).on_conflict_do_update(
-                        index_elements=["result_file_id", "pagina"],
-                        set_={"fallo": True},
-                    )
-                    connection.execute(stmt)
-            event = {
-                "actor_id": actor_id,
-                "actor_name": actor_name,
-                "action": "page_failed",
-                "target_id": str(task_id),
-                "event_source": "PROCESSING",
-                "result_id": result_pk,
-                "result_file_id": result_file_id,
-                "page_number": page,
-                "processing_stage": stage or None,
-                "attempt_number": attempt,
-                "message_id": message_id,
-                "error_code": error_code[:64] or None,
-            }
-            connection.execute(
-                insert(self.activity_table),
-                [{**event, "model_name": model} for model in (models or [None])],
-            )
+        def _run() -> None:
+            with self.engine.begin() as connection:
+                result_pk = self._get_result_pk(connection, str(task_id))
+                if result_pk is None:
+                    return
+                resolved_file_id = result_file_id
+                if resolved_file_id is None and current_file:
+                    resolved_file_id = self._get_file_pk(connection, result_pk, current_file)
+                if resolved_file_id is not None and page is not None:
+                    if self.sqlserver:
+                        connection.execute(
+                            _SQLSERVER_MARK_PAGE_FAILED,
+                            {"result_file_id": int(resolved_file_id), "pagina": int(page)},
+                        )
+                    else:
+                        stmt = pg_insert(self.result_page_table).values(
+                            result_file_id=int(resolved_file_id), pagina=int(page), fallo=True
+                        ).on_conflict_do_update(
+                            index_elements=["result_file_id", "pagina"],
+                            set_={"fallo": True},
+                        )
+                        connection.execute(stmt)
+                connection.execute(
+                    self.update_failed_page,
+                    {
+                        "added": failed_items,
+                        "max_file_idx": file_index or 0,
+                        "filename": current_file or "",
+                        "updated_at": now,
+                        "result_pk": result_pk,
+                    },
+                )
+                results, users = self.results_table.c, self.user_table.c
+                actor_id, actor_name = connection.execute(
+                    select(users.id, users.username)
+                    .join_from(self.results_table, self.user_table, results.user_id == users.id)
+                    .where(results.id == result_pk)
+                ).one()
+                event = {
+                    "actor_id": actor_id,
+                    "actor_name": actor_name,
+                    "action": "page_failed",
+                    "target_id": str(task_id),
+                    "event_source": "PROCESSING",
+                    "result_id": result_pk,
+                    "result_file_id": resolved_file_id,
+                    "page_number": page,
+                    "processing_stage": stage or None,
+                    "attempt_number": attempt,
+                    "message_id": message_id,
+                    "error_code": error_code[:64] or None,
+                }
+                connection.execute(
+                    insert(self.activity_table),
+                    [{**event, "model_name": model} for model in (models or [None])],
+                )
+
+        run_with_deadlock_retry(_run)
 
     def close(self) -> None:
         self.engine.dispose()

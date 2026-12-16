@@ -98,14 +98,33 @@ def _prefetch_loop() -> None:
     while True:
         delivery_tag, task = raw_queue.get()
         file_path = task['file_path']
+        task_id = str(task.get('task_id') or '')
         models = task.get('models') or ([task['model_name']] if 'model_name' in task else [])
         try:
+            if database_service.is_task_cached_deleted(task_id):
+                _cleanup_file(file_path)
+                messaging_service.ack_threadsafe(delivery_tag)
+                continue
             if not os.path.exists(file_path):
+                if database_service.is_task_deleted(task_id):
+                    print(
+                        f"[prefetch] Tarea {task_id} eliminada; descartando página {task.get('page')}",
+                        flush=True,
+                    )
+                    messaging_service.ack_threadsafe(delivery_tag)
+                    continue
                 raise FileNotFoundError(f"File not found: {file_path}")
             img = load_image(file_path)
             valid_models, blobs_by_size = inference_service.prepare_blobs(img, models)
             ready_queue.put((delivery_tag, task, valid_models, blobs_by_size))
         except Exception as exc:
+            if not os.path.exists(file_path) and database_service.is_task_deleted(task_id):
+                print(
+                    f"[prefetch] Tarea {task_id} eliminada durante lectura; descartando página {task.get('page')}",
+                    flush=True,
+                )
+                messaging_service.ack_threadsafe(delivery_tag)
+                continue
             print(f"[prefetch] Error en {file_path}: {exc}", flush=True)
             _cleanup_file(file_path)
             _record_failure(task, 'prefetch', exc)
