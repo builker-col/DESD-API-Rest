@@ -293,7 +293,7 @@ docker compose up -d --scale worker=2 --scale duplicate=2
 Si la instalación ya tenía el volumen `tmpfs`, hay que recrearlo una vez, con las colas vacías (borra su contenido): `docker compose down`, `docker volume rm <proyecto>_shared-data`, `docker compose up -d --build`.
 
 ### Colas y Dead-Letter Queues (RabbitMQ)
-- Consola web de administración: `http://localhost:15672`
+- RabbitMQ no publica puertos. Para ver las colas: `docker compose exec rabbitmq rabbitmqctl list_queues name messages`
 - Colas activas: `queue_worker`, `queue_dude`
 - Colas de mensajes fallidos (exchange `desd.dlx`): `queue_worker_dlq`, `queue_dude_dlq`
 
@@ -306,7 +306,6 @@ Con `SENTRY_DSN` en `.env`, la API, `worker` y `duplicate` envían sus errores a
 ### Endpoints de servicios locales
 - **API REST:** `http://localhost:${API_PORT:-5000}`
 - **Healthcheck:** `http://localhost:${API_PORT:-5000}/health`
-- **RabbitMQ Management:** `http://localhost:15672`
 - **PostgreSQL:** `localhost:5432`
 
 ---
