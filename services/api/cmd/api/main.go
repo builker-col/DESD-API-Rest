@@ -15,7 +15,9 @@ import (
 	"desd-api/internal/errreport"
 	"desd-api/internal/hotfolder"
 	"desd-api/internal/httpapi"
+	"desd-api/internal/janitor"
 	"desd-api/internal/queue"
+	"desd-api/internal/version"
 )
 
 type apiStore interface {
@@ -86,6 +88,8 @@ func main() {
 	}
 	defer pub.Close()
 
+	go janitor.Run(ctx, cfg.SharedDataDir, store.GetTaskStatusString)
+
 	if cfg.HotfolderEnabled {
 		go hotfolder.Run(ctx, cfg, store, pub)
 	}
@@ -100,8 +104,8 @@ func main() {
 	}
 
 	go func() {
-		fmt.Printf("[api] Servidor REST Go escuchando en %s (mutool + pdfimages + libvips, max_dim=%dpx, dlx=%s)\n",
-			cfg.ListenAddr, cfg.Converter.MaxDim, cfg.DLXExchange)
+		fmt.Printf("[api] Servidor REST Go %s escuchando en %s (mutool + pdfimages + libvips, max_dim=%dpx, dlx=%s)\n",
+			version.API, cfg.ListenAddr, cfg.Converter.MaxDim, cfg.DLXExchange)
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			fmt.Fprintf(os.Stderr, "[api] Error del servidor HTTP: %v\n", err)
 			errreport.Capture(err, "stage", "http_server")

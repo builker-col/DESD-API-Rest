@@ -1,6 +1,7 @@
 package converter
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -31,6 +32,9 @@ func ConvertDocumentStreaming(
 	if err := os.MkdirAll(outputDir, 0o777); err != nil {
 		return 0, err
 	}
+	if err := waitForRoom(ctx, cfg); err != nil {
+		return 0, err
+	}
 	lower := strings.ToLower(filename)
 	start := time.Now()
 
@@ -56,7 +60,17 @@ func ConvertDocumentStreaming(
 	return totalPages, nil
 }
 
+func waitForRoom(ctx context.Context, cfg config.ConverterConfig) error {
+	if cfg.BeforeRender == nil {
+		return nil
+	}
+	return cfg.BeforeRender(ctx)
+}
+
 func OptimizeImageToDir(ctx context.Context, cfg config.ConverterConfig, srcPath, dstPath string) error {
+	if err := waitForRoom(ctx, cfg); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(dstPath), 0o777); err != nil {
 		return err
 	}
@@ -161,7 +175,8 @@ func convertPDFStreaming(
 		if err == nil {
 			matches, _ := filepath.Glob(rawPrefix + "-*.jpg")
 			sort.Strings(matches)
-			if len(matches) == numPages {
+			// pdfimages puede terminar sin error y dejar archivos cortados si el disco se llena.
+			if len(matches) == numPages && allCompleteJPEG(matches) {
 				for i, src := range matches {
 					dst := filepath.Join(outputDir, fmt.Sprintf("%s_%d.jpg", pagePrefix, i+1))
 					if err := os.Rename(src, dst); err != nil {
@@ -218,6 +233,10 @@ func convertPDFStreaming(
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
+			if err := waitForRoom(ctx, cfg); err != nil {
+				errCh <- err
+				return
+			}
 			paths, err := renderPDFRangeWithMutool(ctx, cfg, pdfPath, outputDir, pagePrefix, r.start, r.end)
 			if err != nil {
 				paths, err = renderPDFRangeWithPdftoppm(ctx, cfg, pdfPath, outputDir, pagePrefix, r.start, r.end)
@@ -245,6 +264,34 @@ func convertPDFStreaming(
 		}
 	}
 	return numPages, "mutool-parallel", nil
+}
+
+// allCompleteJPEG comprueba que cada archivo termine con el marcador de fin de JPEG.
+func allCompleteJPEG(paths []string) bool {
+	for _, path := range paths {
+		if !completeJPEG(path) {
+			return false
+		}
+	}
+	return true
+}
+
+func completeJPEG(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Size() < 4 {
+		return false
+	}
+	// Algunos JPEG traen bytes de relleno después del marcador.
+	tail := make([]byte, min(info.Size(), 1024))
+	if _, err := f.ReadAt(tail, info.Size()-int64(len(tail))); err != nil {
+		return false
+	}
+	return bytes.Contains(tail, []byte{0xFF, 0xD9})
 }
 
 func renderPDFRangeWithMutool(ctx context.Context, cfg config.ConverterConfig, pdfPath, outputDir, pagePrefix string, startPage, endPage int) ([]string, error) {
@@ -381,6 +428,10 @@ func convertTIFFWithVips(ctx context.Context, cfg config.ConverterConfig, tiffPa
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
+			if err := waitForRoom(ctx, cfg); err != nil {
+				errCh <- err
+				return
+			}
 			srcSpec := fmt.Sprintf("%s[page=%d]", tiffPath, pageIdx)
 			dst := filepath.Join(outputDir, fmt.Sprintf("%s_%d.jpg", pagePrefix, pageIdx+1))
 			outSpec := fmt.Sprintf("%s[Q=%d,strip]", dst, cfg.JPEGQuality)

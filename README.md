@@ -2,7 +2,7 @@
 
 Plataforma de microservicios de alto rendimiento para **control de calidad documental mediante visión por computador** y **detección de páginas duplicadas** sobre documentos escaneados (`PDF`, `TIFF`/`Multi-TIFF`, `JPG`, `PNG`, `ZIP`).
 
-Diseñada con una arquitectura políglota orientada a eventos (**Go 1.25 + Python 3.12 + PostgreSQL o SQL Server + RabbitMQ 3 + `tmpfs`**), capaz de procesar **>20 páginas por segundo a través de los 4 modelos simultáneamente** tanto por **API REST** como por **Hot-Folder local** sin latencia de red.
+Diseñada con una arquitectura políglota orientada a eventos (**Go 1.25 + Python 3.12 + PostgreSQL o SQL Server + RabbitMQ 3**), capaz de procesar **>20 páginas por segundo a través de los 4 modelos simultáneamente** tanto por **API REST** como por **Hot-Folder local** sin latencia de red.
 
 ---
 
@@ -49,7 +49,7 @@ flowchart LR
         EXP["Exportador CSV (Resultados/Metadatos)<br/>& Reporte Excel (.xlsx)"]
     end
 
-    TMP[("/shared-data<br/>tmpfs 2 GB en RAM")]
+    TMP[("/shared-data<br/>volumen en disco")]
     RMQ[("RabbitMQ 3<br/>queue_worker · queue_dude<br/>+ DLX/DLQ")]
     DB[("PostgreSQL o SQL Server<br/>user · encargado_users<br/>result · result_file · result_item<br/>result_prediction · result_duplicate · activity_event")]
 
@@ -81,7 +81,7 @@ flowchart LR
 
 ```text
 DESD-API-Rest/
-├── docker-compose.yml              # Orquestación con healthchecks, tmpfs y restart policies
+├── docker-compose.yml              # Orquestación con healthchecks, volúmenes y restart policies
 ├── docker-compose.sqlserver.yml    # Variante para conectar con SQL Server
 ├── docker-compose.sqlserver.local.yml # Instancia SQL Server de desarrollo
 ├── .env.example                    # Plantilla de variables de entorno
@@ -285,7 +285,12 @@ En servidores con muchos núcleos de CPU puedes levantar múltiples réplicas de
 ```bash
 docker compose up -d --scale worker=2 --scale duplicate=2
 ```
-*(Ajusta `INFERENCE_NUM_THREADS` en `.env` si corres varias réplicas en el mismo host para evitar contención de hilos.)*
+*(Cada worker calcula solo sus hilos de inferencia según las CPUs disponibles y el número de réplicas. Si cambias la cantidad de réplicas, ejecuta `docker compose restart worker`.)*
+
+### Volumen compartido
+`shared-data` es un volumen en disco. La conversión se pausa cuando queda menos del 10 % libre (máximo 2 GB) y, tras 5 minutos sin espacio, la tarea queda `FAILED`. Cada hora se borran los restos con más de 24 h de tareas terminadas.
+
+Si la instalación ya tenía el volumen `tmpfs`, hay que recrearlo una vez, con las colas vacías (borra su contenido): `docker compose down`, `docker volume rm <proyecto>_shared-data`, `docker compose up -d --build`.
 
 ### Colas y Dead-Letter Queues (RabbitMQ)
 - Consola web de administración: `http://localhost:15672`

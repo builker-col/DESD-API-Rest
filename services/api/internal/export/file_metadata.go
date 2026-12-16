@@ -12,7 +12,7 @@ import (
 
 func WriteFileMetadataCSV(w io.Writer, taskID string, files []db.ResultFile) error {
 	csvWriter := csv.NewWriter(w)
-	if err := csvWriter.Write([]string{"task_id", "nombre_archivo", "formato", "dpi_x", "dpi_y", "tiene_ocr", "compresion", "file_path"}); err != nil {
+	if err := csvWriter.Write([]string{"task_id", "nombre_archivo", "formato", "dpi_x", "dpi_y", "tiene_ocr", "compresion", "file_path", "version_api"}); err != nil {
 		return err
 	}
 	taskID = spreadsheetText(taskID)
@@ -27,7 +27,7 @@ func WriteFileMetadataCSV(w io.Writer, taskID string, files []db.ResultFile) err
 		if err := csvWriter.Write([]string{
 			taskID, spreadsheetText(f.Filename), metadataText(f.FileFormat),
 			metadataDPI(f.DPIX), metadataDPI(f.DPIY), ocr, metadataText(f.Compression),
-			spreadsheetText(f.FilePath),
+			spreadsheetText(f.FilePath), metadataText(f.APIVersion),
 		}); err != nil {
 			return err
 		}

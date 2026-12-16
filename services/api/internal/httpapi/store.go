@@ -49,6 +49,8 @@ type Store interface {
 	ingest.FileRegistry
 	ListResultFileMetadata(ctx context.Context, resultID int) ([]db.ResultFile, error)
 
+	ListEmpresaModelos(ctx context.Context, empresaID int) ([]string, error)
+	SetEmpresaModelos(ctx context.Context, empresaID int, models []string) ([]string, error)
 	ListUserEmpresas(ctx context.Context, userID int) ([]db.Empresa, error)
 	ListEmpresas(ctx context.Context) ([]db.Empresa, error)
 	CreateEmpresa(ctx context.Context, codigo, nombre string, isActive bool) (*db.Empresa, error)

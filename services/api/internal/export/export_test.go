@@ -117,17 +117,18 @@ func TestResultsCSVFilePath(t *testing.T) {
 
 func TestFileMetadataCSVFilePath(t *testing.T) {
 	var out bytes.Buffer
+	apiVersion := "1.1.0"
 	files := []db.ResultFile{
-		{Filename: "a.pdf", FilePath: `C:\documentos\a.pdf`},
+		{Filename: "a.pdf", FilePath: `C:\documentos\a.pdf`, APIVersion: &apiVersion},
 		{Filename: "b.pdf", FilePath: "+archivo.zip/b.pdf"},
 	}
 	if err := WriteFileMetadataCSV(&out, "lote", files); err != nil {
 		t.Fatal(err)
 	}
 	assertCSVRecords(t, out.Bytes(), [][]string{
-		{"task_id", "nombre_archivo", "formato", "dpi_x", "dpi_y", "tiene_ocr", "compresion", "file_path"},
-		{"lote", "a.pdf", "", "", "", "", "", `C:\documentos\a.pdf`},
-		{"lote", "b.pdf", "", "", "", "", "", "'+archivo.zip/b.pdf"},
+		{"task_id", "nombre_archivo", "formato", "dpi_x", "dpi_y", "tiene_ocr", "compresion", "file_path", "version_api"},
+		{"lote", "a.pdf", "", "", "", "", "", `C:\documentos\a.pdf`, "1.1.0"},
+		{"lote", "b.pdf", "", "", "", "", "", "'+archivo.zip/b.pdf", ""},
 	})
 }
 

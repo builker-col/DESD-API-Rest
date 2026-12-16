@@ -3,9 +3,11 @@ package hotfolder
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -13,6 +15,7 @@ import (
 
 	"desd-api/internal/config"
 	"desd-api/internal/converter"
+	"desd-api/internal/db"
 	"desd-api/internal/errreport"
 	"desd-api/internal/export"
 	"desd-api/internal/ingest"
@@ -48,6 +51,7 @@ type Store interface {
 	ingest.FileRegistry
 	FinalizeIngestion(ctx context.Context, resultID int, totalFiles int, expectedItems int) (string, error)
 	UpdateResultFilesDir(ctx context.Context, taskID, dirPath string) error
+	ModelsForUpload(ctx context.Context, userID, empresaID int) ([]string, error)
 }
 
 func Run(ctx context.Context, cfg config.Config, store Store, pub *queue.Publisher) {
@@ -213,6 +217,23 @@ func moveToFailed(failedDir, srcPath, taskID, reason string) {
 	}
 }
 
+// rejectBatch aparta un lote que no se puede procesar. Con action=keep los
+// originales se quedan donde están.
+func rejectBatch(failedRoot string, loc triggerLocation, taskID, action, reason string) {
+	fmt.Printf("[hotfolder] Lote '%s' rechazado: %s\n", taskID, reason)
+	if action != "keep" {
+		for _, src := range collectInputFiles(loc.SourceDir) {
+			if src != loc.TriggerPath {
+				moveToFailed(failedRoot, src, taskID, reason)
+			}
+		}
+	}
+	moveToFailed(failedRoot, loc.TriggerPath, taskID, reason)
+	if loc.IsSubdir {
+		_ = os.Remove(loc.SourceDir)
+	}
+}
+
 func ingestBatch(ctx context.Context, cfg config.Config, store Store, pub *queue.Publisher, loc triggerLocation) *activeJob {
 	processingRoot := filepath.Join(cfg.HotfolderRoot, "processing")
 	doneRoot := filepath.Join(cfg.HotfolderRoot, "done")
@@ -224,11 +245,8 @@ func ingestBatch(ctx context.Context, cfg config.Config, store Store, pub *queue
 		return nil
 	}
 
-	rawModels := tCfg["models"]
-	if rawModels == "" {
-		rawModels = "cude,rode,legibility,tilde,blanco"
-	}
-	models := ingest.UniqueModels(rawModels)
+	// Sin "models" en el trigger se usan los que tenga asignados el proyecto.
+	models := ingest.UniqueModels(tCfg["models"])
 
 	action := strings.ToLower(tCfg["action"])
 	if action != "move" && action != "delete" && action != "keep" {
@@ -283,7 +301,7 @@ func ingestBatch(ctx context.Context, cfg config.Config, store Store, pub *queue
 				invalid = append(invalid, m)
 			}
 		}
-		if len(models) == 0 || len(invalid) > 0 {
+		if len(invalid) > 0 {
 			moveToFailed(failedRoot, loc.TriggerPath, fmt.Sprintf("invalid_models_%d", time.Now().Unix()), "Modelos inválidos")
 			return nil
 		}
@@ -299,6 +317,26 @@ func ingestBatch(ctx context.Context, cfg config.Config, store Store, pub *queue
 	}
 	userID, err := store.ResolveUserID(ctx, username)
 	if err != nil {
+		return nil
+	}
+
+	allowed, err := store.ModelsForUpload(ctx, userID, empresaID)
+	if err != nil {
+		if errors.Is(err, db.ErrEmpresaNotAllowed) {
+			rejectBatch(failedRoot, loc, taskID, action, err.Error())
+		}
+		return nil
+	}
+	required := models
+	if isDuplicate {
+		required = []string{"dude"}
+	} else if len(models) == 0 {
+		models = slices.DeleteFunc(slices.Clone(allowed), func(m string) bool { return m == "dude" })
+		required = models
+	}
+	if len(required) == 0 || slices.ContainsFunc(required, func(m string) bool { return !slices.Contains(allowed, m) }) {
+		rejectBatch(failedRoot, loc, taskID, action, fmt.Sprintf(
+			"modelos no permitidos para el proyecto: pedidos=%v asignados=%v", required, allowed))
 		return nil
 	}
 
@@ -363,19 +401,26 @@ func ingestBatch(ctx context.Context, cfg config.Config, store Store, pub *queue
 	if err != nil {
 		fmt.Printf("[hotfolder] No se pudo crear la tarea %s: %v\n", taskID, err)
 		errreport.Capture(err, "stage", "hotfolder", "task_id", taskID)
+		// Los archivos ya se movieron a processing: sin tarea nadie los recogería.
+		if action != "keep" {
+			for _, in := range staged {
+				moveToFailed(failedRoot, in.Path, taskID, err.Error())
+			}
+		}
 		return nil
 	}
 
 	start := time.Now()
 	batch := ingest.Batch{ResultID: resultID, TaskID: taskID, Source: "hotfolder", Files: store}
-	validFiles, totalPages := ingest.FilesStreaming(ctx, cfg, pub, batch, models, isDuplicate, staged, func(in ingest.StagedInput, fErr error) {
+	summary := ingest.FilesStreaming(ctx, cfg, pub, batch, models, isDuplicate, staged, func(in ingest.StagedInput, fErr error) {
 		fmt.Printf("[hotfolder] Omitiendo %s: %v\n", in.Filename, fErr)
 		if action != "keep" {
 			moveToFailed(failedRoot, in.Path, taskID, fErr.Error())
 		}
 	})
 
-	if validFiles == 0 || (!isDuplicate && totalPages == 0) {
+	validFiles, totalPages := summary.ValidFiles, summary.Pages
+	if (isDuplicate && (validFiles == 0 || summary.Incomplete)) || (!isDuplicate && totalPages == 0) {
 		_ = store.SetTaskStatus(ctx, resultID, "FAILED", 0)
 		_ = os.RemoveAll(filepath.Join(cfg.SharedDataDir, taskID))
 		_ = os.RemoveAll(batchProcDir)
@@ -393,6 +438,9 @@ func ingestBatch(ctx context.Context, cfg config.Config, store Store, pub *queue
 		_ = store.SetTaskStatus(ctx, resultID, "PENDING", validFiles)
 	} else {
 		_, _ = store.FinalizeIngestion(ctx, resultID, validFiles, totalPages*len(models))
+		if summary.Incomplete {
+			_ = store.SetTaskStatus(ctx, resultID, "FAILED", validFiles)
+		}
 	}
 
 	fmt.Printf("[hotfolder] Lote '%s' encolado (%d archivos, %d págs, %s) en %.3fs | action=%s, export=%s\n",

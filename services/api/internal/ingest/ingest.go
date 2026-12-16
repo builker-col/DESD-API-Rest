@@ -10,11 +10,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"desd-api/internal/config"
 	"desd-api/internal/converter"
 	"desd-api/internal/db"
+	"desd-api/internal/diskspace"
 	"desd-api/internal/queue"
 )
 
@@ -95,6 +95,16 @@ func UniqueModels(raw string) []string {
 	return out
 }
 
+// Summary resume la ingesta de un lote.
+type Summary struct {
+	ValidFiles int
+	// Pages son las páginas encoladas, incluidas las de archivos que fallaron a medias.
+	Pages  int
+	Failed []string
+	// Incomplete indica que un archivo quedó truncado o sin procesar por falta de espacio.
+	Incomplete bool
+}
+
 func FilesStreaming(
 	ctx context.Context,
 	cfg config.Config,
@@ -104,7 +114,10 @@ func FilesStreaming(
 	isDuplicate bool,
 	inputs []StagedInput,
 	onFileError func(in StagedInput, err error),
-) (int, int) {
+) Summary {
+	cfg.Converter.BeforeRender = func(ctx context.Context) error {
+		return diskspace.Wait(ctx, cfg.SharedDataDir)
+	}
 	taskID := batch.TaskID
 	taskSharedDir := filepath.Join(cfg.SharedDataDir, taskID)
 	_ = os.MkdirAll(taskSharedDir, 0o777)
@@ -132,8 +145,8 @@ func FilesStreaming(
 		workers = 1
 	}
 
-	var validFiles int64
-	var totalPages int64
+	var summary Summary
+	var mu sync.Mutex
 	var wg sync.WaitGroup
 
 	for w := 0; w < workers; w++ {
@@ -145,22 +158,31 @@ func FilesStreaming(
 				if in.RemoveAfterIngest && in.Path != "" {
 					_ = os.Remove(in.Path)
 				}
+				mu.Lock()
+				summary.Pages += pages
+				if err != nil {
+					summary.Failed = append(summary.Failed, in.Filename)
+					// En duplicados no hay páginas encoladas: el documento parcial se descarta.
+					if (!isDuplicate && pages > 0) || diskspace.IsNoSpace(err) || diskspace.Low(cfg.SharedDataDir) {
+						summary.Incomplete = true
+					}
+				} else {
+					summary.ValidFiles += vc
+				}
+				mu.Unlock()
 				if err != nil {
 					if onFileError != nil {
 						onFileError(in, err)
 					} else {
 						fmt.Printf("[ingest] Error en %s: %v\n", in.Filename, err)
 					}
-					continue
 				}
-				atomic.AddInt64(&validFiles, int64(vc))
-				atomic.AddInt64(&totalPages, int64(pages))
 			}
 		}()
 	}
 	wg.Wait()
 
-	return int(atomic.LoadInt64(&validFiles)), int(atomic.LoadInt64(&totalPages))
+	return summary
 }
 
 func ingestSingle(
@@ -207,6 +229,9 @@ func ingestSingle(
 			}
 			innerIdx++
 
+			if err := diskspace.Wait(ctx, cfg.SharedDataDir); err != nil {
+				return vc, pages, err
+			}
 			rc, err := zf.Open()
 			if err != nil {
 				return vc, pages, err
@@ -229,12 +254,12 @@ func ingestSingle(
 				FilePath:  basePath + "/" + zf.Name,
 				SizeBytes: written,
 			}, in.Index, fmt.Sprintf("%d_%d", in.Index, innerIdx), extractedPath, innerExt, taskSharedDir, models, isDuplicate)
+			pages += p
 			if err != nil {
 				return vc, pages, err
 			}
 			_ = os.Remove(extractedPath)
 			vc += c
-			pages += p
 		}
 		if vc == 0 {
 			return 0, 0, fmt.Errorf("ZIP sin archivos soportados: %s", in.Filename)
@@ -311,16 +336,20 @@ func convertAndStreamOne(
 ) (int, int, error) {
 	if validDocExt[ext] {
 		if isDuplicate {
-			docDir := filepath.Join(taskSharedDir, lowerName)
+			docDir := duplicateDocDir(taskSharedDir, fileID, lowerName)
 			pages, err := converter.ConvertDocumentStreaming(ctx, cfg.Converter, srcPath, lowerName, docDir, "page", nil)
 			if err != nil {
+				_ = os.RemoveAll(filepath.Dir(docDir)) // un documento a medias no debe compararse
 				return 0, 0, err
 			}
 			return 1, pages, nil
 		}
 
+		// published cuenta lo que ya está en la cola, aunque la conversión falle después.
+		var mu sync.Mutex
+		published := make(map[string]bool)
 		onPage := func(pageNum int, imgPath string) error {
-			return pub.PublishJSON(ctx, cfg.WorkerQueue, WorkerPageMessage{
+			err := pub.PublishJSON(ctx, cfg.WorkerQueue, WorkerPageMessage{
 				Filename:     lowerName,
 				FilePath:     imgPath,
 				TaskID:       taskID,
@@ -329,19 +358,27 @@ func convertAndStreamOne(
 				FileIndex:    fileIdx,
 				ResultFileID: fileID,
 			})
+			if err == nil {
+				mu.Lock()
+				published[imgPath] = true
+				mu.Unlock()
+			}
+			return err
 		}
 		baseNoExt := strings.TrimSuffix(lowerName, filepath.Ext(lowerName))
+		pagePrefix := fmt.Sprintf("%s_%s_page", prefixID, baseNoExt)
 		pages, err := converter.ConvertDocumentStreaming(
 			ctx,
 			cfg.Converter,
 			srcPath,
 			lowerName,
 			taskSharedDir,
-			fmt.Sprintf("%s_%s_page", prefixID, baseNoExt),
+			pagePrefix,
 			onPage,
 		)
 		if err != nil {
-			return 0, pages, err
+			removeUnpublished(taskSharedDir, pagePrefix, published)
+			return 0, len(published), err
 		}
 		return 1, pages, nil
 	}
@@ -363,10 +400,35 @@ func convertAndStreamOne(
 			FileIndex:    fileIdx,
 			ResultFileID: fileID,
 		}); err != nil {
-			return 1, 0, err
+			_ = os.Remove(dst)
+			return 0, 0, err
 		}
 		return 1, 1, nil
 	}
 
 	return 0, 0, fmt.Errorf("extensión no soportada: %s", lowerName)
+}
+
+// removeUnpublished borra las imágenes de un documento fallido que ningún worker va a consumir.
+func removeUnpublished(dir, pagePrefix string, published map[string]bool) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		for _, tmp := range []string{"__fast_", "__m_", "__p_", "__s_"} {
+			name = strings.TrimPrefix(name, tmp)
+		}
+		path := filepath.Join(dir, e.Name())
+		if strings.HasPrefix(name, pagePrefix) && !published[path] {
+			_ = os.Remove(path)
+		}
+	}
+}
+
+// duplicateDocDir separa por id los documentos de un lote que comparten nombre.
+// El servicio duplicate lee esta estructura en services/documents.py.
+func duplicateDocDir(taskDir string, fileID int, name string) string {
+	return filepath.Join(taskDir, strconv.Itoa(fileID), name)
 }

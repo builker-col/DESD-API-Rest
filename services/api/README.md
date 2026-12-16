@@ -4,7 +4,7 @@ Binario estático compilado en **Go 1.25** (`CGO_ENABLED=0`) que concentra en un
 
 1. **API REST v1** (`net/http` + JWT HS256 + RBAC `admin`/`encargado`/`user` + `bcrypt` + caché CIDR de `allowed_ips`).
 2. **Motor de conversión ultrarrápido** (`pdfimages -j`, `mutool draw` paralelo por bloques a `960px`, `libvips` SIMD para Multi-TIFF e imágenes grandes).
-3. **Ingesta en streaming** hacia `/shared-data` (`tmpfs`), registro de metadatos de archivo en `result_file` y publicación a RabbitMQ (`queue_worker` / `queue_dude` con DLQ).
+3. **Ingesta en streaming** hacia `/shared-data` (volumen en disco), registro de metadatos de archivo en `result_file` y publicación a RabbitMQ (`queue_worker` / `queue_dude` con DLQ).
 4. **Exportación CSV en streaming** desde PostgreSQL o SQL Server y **reporte Excel (`.xlsx`)** con `excelize/v2` (detalle de archivos procesados + resumen por usuario).
 5. **Estadísticas diarias** por usuario y **bitácora administrativa** con filtros de fecha, autor y paginación.
 6. **Hot-Folder Watcher integrado** (opcional vía `HOTFOLDER_ENABLED=true`).
@@ -51,7 +51,7 @@ services/api/
 | `CONVERTER_FAST_PDFIMAGES` | `1` | Activa extracción sin rasterizado para PDFs escaneados JPEG |
 | `CONVERTER_PDF_CHUNK_SIZE` | `8` | Páginas por bloque paralelo en `mutool` |
 | `INGEST_CONCURRENCY` | `4` | Goroutines simultáneas de conversión por lote |
-| `SHARED_DATA_DIR` | `/shared-data` | Volumen compartido (`tmpfs`) |
+| `SHARED_DATA_DIR` | `/shared-data` | Volumen compartido en disco |
 | `HOTFOLDER_ENABLED` | `true` | Habilita el watcher local dentro del mismo proceso |
 | `HOTFOLDER_ROOT` | `/hotfolder` | Carpeta raíz del hot-folder |
 | `HOTFOLDER_POLL_INTERVAL` | `0.5` | Intervalo de sondeo en segundos |
@@ -123,6 +123,26 @@ El binario incluye modo healthcheck sin depender de `curl`:
 Consulta `GET http://127.0.0.1:5000/health` y retorna código `0` si el motor seleccionado y RabbitMQ están sanos o `1` en caso contrario. La respuesta incluye la clave `postgres` o `sqlserver` según `DB_ENGINE`.
 
 ---
+
+## Modelos por proyecto
+
+Cada proyecto solo puede usar los modelos que un administrador le asigne (`cude`, `rode`, `legibility`, `tilde`, `blanco` y `dude` para duplicados). El límite es del proyecto, así que aplica también a los administradores.
+
+| Método y ruta | Quién | Uso |
+|---|---|---|
+| `GET /api/v1/admin/empresas/{empresa_id}/modelos` | admin | Modelos asignados |
+| `PUT /api/v1/admin/empresas/{empresa_id}/modelos` | admin | Reemplaza la lista: `{"modelos": ["cude", "rode"]}` |
+| `GET /api/v1/empresas` | usuario | Sus proyectos, cada uno con `modelos` |
+
+- Un proyecto nuevo no tiene modelos. La migración dio todos a los que ya existían.
+- Pedir un modelo no asignado responde `403` con la lista en `models`.
+- En el hot-folder, sin `models` en el `trigger.txt` se usan los del proyecto; un lote no permitido pasa a `failed/`.
+
+## Versión de la API
+
+Cada archivo guarda en `result_file.api_version` el commit de Git con el que se compiló la API, y el CSV de metadatos lo muestra en `version_api`. Se toma solo al construir con Docker Compose; fuera de Docker queda `dev`. Los cambios sin commit no se reflejan: la imagen registra el último commit. Los archivos anteriores quedan en `NULL`.
+
+Para construir sin Compose: `docker build --build-context gitdir=.git services/api`.
 
 ## Referencia de endpoints
 

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"context"
 	"os"
 	"runtime"
 	"strconv"
@@ -14,6 +15,8 @@ type ConverterConfig struct {
 	JPEGQuality   int
 	FastPDFImages bool
 	PDFChunkSize  int
+	// BeforeRender, si está definida, se llama antes de escribir imágenes en disco.
+	BeforeRender func(context.Context) error
 }
 
 const (

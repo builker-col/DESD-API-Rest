@@ -6,7 +6,11 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
-RUN CGO_ENABLED=0 go build -mod=readonly -ldflags="-s -w" -o /desd-api ./cmd/api
+# gitdir es la carpeta .git del repositorio (additional_contexts en docker-compose.yml).
+COPY --from=gitdir . /tmp/git
+RUN commit="$(git --git-dir=/tmp/git rev-parse --short=12 HEAD)" \
+    && CGO_ENABLED=0 go build -mod=readonly \
+       -ldflags="-s -w -X desd-api/internal/version.API=$commit" -o /desd-api ./cmd/api
 
 # Etapa 2: runtime mínimo con MuPDF (mutool), Poppler (pdfimages/pdfinfo/pdftoppm) y libvips (SIMD)
 FROM debian:bookworm-slim

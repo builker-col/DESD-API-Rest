@@ -14,11 +14,11 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"desd-api/internal/config"
 	"desd-api/internal/db"
+	"desd-api/internal/diskspace"
 	"desd-api/internal/export"
 	"desd-api/internal/ingest"
 	"desd-api/internal/queue"
@@ -100,6 +100,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/admin/allowed_ips/{allowed_ip_id}", s.requireAdmin(s.handleAdminIPDelete))
 
 	// Proyectos (empresas) y membresías
+	mux.HandleFunc("GET /api/v1/admin/empresas/{empresa_id}/modelos", s.requireAdmin(s.handleAdminEmpresaModels))
+	mux.HandleFunc("PUT /api/v1/admin/empresas/{empresa_id}/modelos", s.requireAdmin(s.audit("empresa_updated", s.handleAdminEmpresaModelsSet)))
 	mux.HandleFunc("GET /api/v1/empresas", s.requireAuth(s.handleUserEmpresas))
 	mux.HandleFunc("GET /api/v1/admin/empresas", s.requireAdmin(s.handleAdminEmpresaList))
 	mux.HandleFunc("POST /api/v1/admin/empresas", s.requireAdmin(s.audit("empresa_created", s.handleAdminEmpresaCreate)))
@@ -297,13 +299,7 @@ func (tw *trackingWriter) Write(p []byte) (int, error) {
 }
 
 func isNoSpaceError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, syscall.ENOSPC) {
-		return true
-	}
-	return strings.Contains(strings.ToLower(err.Error()), "no space left on device")
+	return diskspace.IsNoSpace(err)
 }
 
 func classifyMultipartError(err error) (int, string) {
@@ -460,6 +456,11 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request, fields map[s
 		writeJSONError(w, http.StatusForbidden, "Empresa not allowed")
 		return 0, false
 	}
+	var denied *db.ModelNotAllowedError
+	if errors.As(err, &denied) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Models not allowed for this project", "models": denied.Models})
+		return 0, false
+	}
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return 0, false
@@ -525,10 +526,12 @@ func (s *Server) handleWorkerUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		slog.Error("error ingiriendo archivo", "task_id", taskID, "filename", in.Filename, "error", fileErr)
 	}
-	validFiles, totalPages := ingest.FilesStreaming(r.Context(), s.cfg, s.pub,
+	summary := ingest.FilesStreaming(r.Context(), s.cfg, s.pub,
 		ingest.Batch{ResultID: resultID, TaskID: taskID, Source: "api", Files: s.store}, models, false, inputs, onFileError)
-	if validFiles == 0 || totalPages == 0 {
-		_ = s.store.SetTaskStatus(r.Context(), resultID, "FAILED", 0)
+	// El registro debe quedar consistente aunque el cliente haya cancelado.
+	dbCtx := context.WithoutCancel(r.Context())
+	if summary.Pages == 0 {
+		_ = s.store.SetTaskStatus(dbCtx, resultID, "FAILED", 0)
 		if storageFull.Load() {
 			writeJSONError(w, http.StatusInsufficientStorage, "Temporary upload storage is full; please retry")
 			return
@@ -537,12 +540,34 @@ func (s *Server) handleWorkerUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := s.store.FinalizeIngestion(r.Context(), resultID, validFiles, totalPages*len(models)); err != nil {
+	// Las páginas ya encoladas cuentan aunque su archivo haya fallado a medias.
+	if _, err := s.store.FinalizeIngestion(dbCtx, resultID, summary.ValidFiles, summary.Pages*len(models)); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if summary.Incomplete {
+		_ = s.store.SetTaskStatus(dbCtx, resultID, "FAILED", summary.ValidFiles)
+		writeIncomplete(w, taskID, summary, storageFull.Load())
+		return
+	}
 
-	writeJSON(w, http.StatusAccepted, map[string]string{"task_id": taskID})
+	writeAccepted(w, taskID, summary)
+}
+
+func writeAccepted(w http.ResponseWriter, taskID string, summary ingest.Summary) {
+	body := map[string]any{"task_id": taskID}
+	if len(summary.Failed) > 0 {
+		body["failed_files"] = summary.Failed
+	}
+	writeJSON(w, http.StatusAccepted, body)
+}
+
+func writeIncomplete(w http.ResponseWriter, taskID string, summary ingest.Summary, storageFull bool) {
+	status, message := http.StatusUnprocessableEntity, "Task is incomplete: some files could not be fully processed"
+	if storageFull {
+		status, message = http.StatusInsufficientStorage, "Task is incomplete: temporary upload storage is full"
+	}
+	writeJSON(w, status, map[string]any{"error": message, "task_id": taskID, "failed_files": summary.Failed})
 }
 
 func (s *Server) handleDuplicateUpload(w http.ResponseWriter, r *http.Request) {
@@ -586,8 +611,16 @@ func (s *Server) handleDuplicateUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		slog.Error("error ingiriendo archivo para duplicados", "task_id", taskID, "filename", in.Filename, "error", fileErr)
 	}
-	validFiles, _ := ingest.FilesStreaming(r.Context(), s.cfg, s.pub,
+	summary := ingest.FilesStreaming(r.Context(), s.cfg, s.pub,
 		ingest.Batch{ResultID: resultID, TaskID: taskID, Source: "api", Files: s.store}, []string{"dude"}, true, inputs, onFileError)
+	validFiles := summary.ValidFiles
+	taskDir := filepath.Join(s.cfg.SharedDataDir, taskID)
+	if summary.Incomplete {
+		_ = s.store.SetTaskStatus(context.WithoutCancel(r.Context()), resultID, "FAILED", validFiles)
+		_ = os.RemoveAll(taskDir)
+		writeIncomplete(w, taskID, summary, storageFull.Load())
+		return
+	}
 	if validFiles == 0 {
 		_ = s.store.SetTaskStatus(r.Context(), resultID, "FAILED", 0)
 		if storageFull.Load() {
@@ -598,7 +631,6 @@ func (s *Server) handleDuplicateUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	taskDir := filepath.Join(s.cfg.SharedDataDir, taskID)
 	if err := s.pub.PublishJSON(r.Context(), s.cfg.DuplicateQueue, ingest.DuplicateTaskMessage{
 		FolderPath: taskDir,
 		TaskID:     taskID,
@@ -609,7 +641,7 @@ func (s *Server) handleDuplicateUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.store.SetTaskStatus(r.Context(), resultID, "PENDING", validFiles)
 
-	writeJSON(w, http.StatusAccepted, map[string]string{"task_id": taskID})
+	writeAccepted(w, taskID, summary)
 }
 
 func resolveTaskScope(

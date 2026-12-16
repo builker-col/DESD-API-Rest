@@ -8,6 +8,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"desd-api/internal/version"
 )
 
 func TestCreateTaskResolvesEmpresa(t *testing.T) {
@@ -90,6 +92,8 @@ func TestCreateTaskResolvesEmpresa(t *testing.T) {
 				case *SQLServerStore:
 					check(s.pool.QueryRowContext(ctx, q["empresa"], code+"-"+suffix, active).Scan(&id))
 				}
+				_, err := store.(modelStore).SetEmpresaModelos(ctx, id, []string{"rode"})
+				check(err)
 				return id
 			}
 			user, err := store.CreateUser(ctx, "empresa-"+suffix, "integration-password", RoleUser, true)
@@ -138,6 +142,52 @@ func TestCreateTaskResolvesEmpresa(t *testing.T) {
 				if _, err := create(user.ID, requested); !errors.Is(err, ErrEmpresaNotAllowed) {
 					t.Fatalf("empresa %s: error %v, se esperaba ErrEmpresaNotAllowed", name, err)
 				}
+			}
+
+			// Un proyecto recién creado no puede subir nada hasta que se le asignen modelos.
+			models := store.(modelStore)
+			saved, err := models.SetEmpresaModelos(ctx, b, []string{})
+			check(err)
+			var denied *ModelNotAllowedError
+			if _, err := create(admin.ID, b); !errors.As(err, &denied) || len(saved) != 0 {
+				t.Fatalf("proyecto sin modelos: guardados %v, error %v", saved, err)
+			}
+			saved, err = models.SetEmpresaModelos(ctx, b, []string{"tilde", "cude"})
+			check(err)
+			listed, err := models.ListEmpresaModelos(ctx, b)
+			check(err)
+			if !slices.Equal(saved, []string{"cude", "tilde"}) || !slices.Equal(listed, saved) {
+				t.Fatalf("modelos de B: guardados %v, listados %v", saved, listed)
+			}
+			upload, err := models.ModelsForUpload(ctx, admin.ID, b)
+			check(err)
+			if !slices.Equal(upload, saved) {
+				t.Fatalf("modelos para subir: %v", upload)
+			}
+			if got, err := models.ListEmpresaModelos(ctx, 1<<30); err != nil || got != nil {
+				t.Fatalf("proyecto inexistente: %v, %v", got, err)
+			}
+			// Los proyectos anteriores a la migración conservan todos los modelos.
+			seeded, err := models.ListEmpresaModelos(ctx, defaultID)
+			check(err)
+			if len(seeded) != len(AllModels) {
+				t.Fatalf("modelos del proyecto por defecto: %v", seeded)
+			}
+
+			// Cada archivo registra la versión de la API que lo procesó.
+			versioned := store.(interface {
+				InsertResultFile(context.Context, int, string, ResultFile) (int, error)
+				ListResultFileMetadata(context.Context, int) ([]ResultFile, error)
+			})
+			taskID := "version-" + suffix
+			resultID, err := store.CreateTask(ctx, taskID, admin.ID, b, 1, "cude")
+			check(err)
+			_, err = versioned.InsertResultFile(ctx, resultID, taskID, ResultFile{Filename: "a.pdf", FilePath: "a.pdf"})
+			check(err)
+			registered, err := versioned.ListResultFileMetadata(ctx, resultID)
+			check(err)
+			if len(registered) != 1 || registered[0].APIVersion == nil || *registered[0].APIVersion != version.API {
+				t.Fatalf("versión registrada: %+v", registered)
 			}
 
 			members := store.(interface {
@@ -198,4 +248,10 @@ func TestCreateTaskResolvesEmpresa(t *testing.T) {
 			}
 		})
 	}
+}
+
+type modelStore interface {
+	ListEmpresaModelos(context.Context, int) ([]string, error)
+	SetEmpresaModelos(context.Context, int, []string) ([]string, error)
+	ModelsForUpload(context.Context, int, int) ([]string, error)
 }

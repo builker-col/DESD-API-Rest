@@ -107,6 +107,7 @@ type ResultFile struct {
 	Compression *string   `json:"compression,omitempty"`
 	DupRevisado bool      `json:"dup_revisado"`
 	Carpeta     *string   `json:"carpeta,omitempty"`
+	APIVersion  *string   `json:"api_version,omitempty"`
 }
 
 const (
@@ -744,6 +745,13 @@ func (s *Store) CreateTask(ctx context.Context, taskID string, userID, empresaID
 
 	empresaID, err = s.resolveEmpresa(ctx, tx, userID, empresaID)
 	if err != nil {
+		return 0, err
+	}
+	allowed, err := pgModelsIn(ctx, tx, empresaID)
+	if err != nil {
+		return 0, err
+	}
+	if err := checkModels(allowed, modelsCSV); err != nil {
 		return 0, err
 	}
 

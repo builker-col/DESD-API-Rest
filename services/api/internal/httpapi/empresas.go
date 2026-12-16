@@ -3,8 +3,11 @@ package httpapi
 import (
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
+
+	"desd-api/internal/db"
 )
 
 // handleUserEmpresas lista los proyectos que el usuario puede indicar en empresa_id.
@@ -152,6 +155,56 @@ func (s *Server) handleAdminEmpresaMemberRemove(w http.ResponseWriter, r *http.R
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleAdminEmpresaModels lista los modelos asignados a un proyecto.
+func (s *Server) handleAdminEmpresaModels(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r, "empresa_id")
+	if !ok {
+		return
+	}
+	models, err := s.store.ListEmpresaModelos(r.Context(), id)
+	writeModels(w, models, err)
+}
+
+// handleAdminEmpresaModelsSet reemplaza los modelos de un proyecto; una lista vacía los quita todos.
+func (s *Server) handleAdminEmpresaModelsSet(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r, "empresa_id")
+	if !ok {
+		return
+	}
+	activityTarget(r, strconv.Itoa(id))
+	var body struct {
+		Modelos *[]string `json:"modelos"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Modelos == nil {
+		writeJSONError(w, http.StatusBadRequest, `Invalid JSON payload: "modelos" is required`)
+		return
+	}
+	models := []string{}
+	for _, raw := range *body.Modelos {
+		model := strings.ToLower(strings.TrimSpace(raw))
+		if !slices.Contains(db.AllModels, model) {
+			writeJSONError(w, http.StatusBadRequest, "Invalid model: "+raw)
+			return
+		}
+		if !slices.Contains(models, model) {
+			models = append(models, model)
+		}
+	}
+	saved, err := s.store.SetEmpresaModelos(r.Context(), id, models)
+	writeModels(w, saved, err)
+}
+
+func writeModels(w http.ResponseWriter, models []string, err error) {
+	switch {
+	case err != nil:
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+	case models == nil:
+		writeJSONError(w, http.StatusNotFound, "Empresa not found")
+	default:
+		writeJSON(w, http.StatusOK, map[string]any{"modelos": models})
+	}
 }
 
 func pathID(w http.ResponseWriter, r *http.Request, name string) (int, bool) {

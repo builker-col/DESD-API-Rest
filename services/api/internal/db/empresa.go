@@ -92,6 +92,8 @@ type Empresa struct {
 	Codigo   string `json:"codigo_visible"`
 	Nombre   string `json:"nombre"`
 	IsActive bool   `json:"is_active"`
+	// Modelos que el proyecto puede usar.
+	Modelos []string `json:"modelos"`
 }
 
 // EmpresaMember es la membresía de un usuario en un proyecto.
@@ -145,7 +147,11 @@ func (s *Store) ListUserEmpresas(ctx context.Context, userID int) ([]Empresa, er
 		return nil, err
 	}
 	defer rows.Close()
-	return scanEmpresas(rows.Next, rows.Scan, rows.Err)
+	empresas, err := scanEmpresas(rows.Next, rows.Scan, rows.Err)
+	if err != nil {
+		return nil, err
+	}
+	return s.withModels(ctx, empresas)
 }
 
 func (s *Store) ListEmpresas(ctx context.Context) ([]Empresa, error) {
@@ -154,7 +160,11 @@ func (s *Store) ListEmpresas(ctx context.Context) ([]Empresa, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	return scanEmpresas(rows.Next, rows.Scan, rows.Err)
+	empresas, err := scanEmpresas(rows.Next, rows.Scan, rows.Err)
+	if err != nil {
+		return nil, err
+	}
+	return s.withModels(ctx, empresas)
 }
 
 func (s *Store) CreateEmpresa(ctx context.Context, codigo, nombre string, isActive bool) (*Empresa, error) {
@@ -163,6 +173,7 @@ func (s *Store) CreateEmpresa(ctx context.Context, codigo, nombre string, isActi
 		INSERT INTO empresa (codigo_visible, nombre, is_active) VALUES ($1, $2, $3)
 		RETURNING id, codigo_visible, nombre, is_active
 	`, codigo, nombre, isActive).Scan(&e.ID, &e.Codigo, &e.Nombre, &e.IsActive)
+	e.Modelos = []string{}
 	return &e, err
 }
 
@@ -178,6 +189,10 @@ func (s *Store) UpdateEmpresa(ctx context.Context, id int, codigo, nombre *strin
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
+	if err != nil {
+		return nil, err
+	}
+	e.Modelos, err = s.ListEmpresaModelos(ctx, id)
 	return &e, err
 }
 
@@ -240,7 +255,11 @@ func (s *SQLServerStore) ListUserEmpresas(ctx context.Context, userID int) ([]Em
 		return nil, err
 	}
 	defer rows.Close()
-	return scanEmpresas(rows.Next, rows.Scan, rows.Err)
+	empresas, err := scanEmpresas(rows.Next, rows.Scan, rows.Err)
+	if err != nil {
+		return nil, err
+	}
+	return s.withModels(ctx, empresas)
 }
 
 func (s *SQLServerStore) ListEmpresas(ctx context.Context) ([]Empresa, error) {
@@ -249,7 +268,11 @@ func (s *SQLServerStore) ListEmpresas(ctx context.Context) ([]Empresa, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	return scanEmpresas(rows.Next, rows.Scan, rows.Err)
+	empresas, err := scanEmpresas(rows.Next, rows.Scan, rows.Err)
+	if err != nil {
+		return nil, err
+	}
+	return s.withModels(ctx, empresas)
 }
 
 func (s *SQLServerStore) CreateEmpresa(ctx context.Context, codigo, nombre string, isActive bool) (*Empresa, error) {
@@ -259,6 +282,7 @@ func (s *SQLServerStore) CreateEmpresa(ctx context.Context, codigo, nombre strin
 		OUTPUT INSERTED.id, INSERTED.codigo_visible, INSERTED.nombre, INSERTED.is_active
 		VALUES (@p1, @p2, @p3)
 	`, codigo, nombre, isActive).Scan(&e.ID, &e.Codigo, &e.Nombre, &e.IsActive)
+	e.Modelos = []string{}
 	return &e, err
 }
 
@@ -273,6 +297,10 @@ func (s *SQLServerStore) UpdateEmpresa(ctx context.Context, id int, codigo, nomb
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
+	if err != nil {
+		return nil, err
+	}
+	e.Modelos, err = s.ListEmpresaModelos(ctx, id)
 	return &e, err
 }
 

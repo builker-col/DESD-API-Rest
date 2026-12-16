@@ -34,6 +34,13 @@ func (s *SQLServerStore) CreateTask(ctx context.Context, taskID string, userID, 
 	if err != nil {
 		return 0, err
 	}
+	allowed, err := sqlServerModelsIn(ctx, tx, empresaID)
+	if err != nil {
+		return 0, err
+	}
+	if err := checkModels(allowed, modelsCSV); err != nil {
+		return 0, err
+	}
 
 	var resultID int
 	err = tx.QueryRowContext(ctx, `
