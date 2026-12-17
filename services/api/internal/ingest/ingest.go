@@ -4,7 +4,6 @@ import (
 	"archive/zip"
 	"context"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -56,6 +55,8 @@ type Batch struct {
 	TaskID   string
 	Source   string
 	Files    FileRegistry
+	// Sample limita el lote a las páginas sorteadas; nil procesa todas.
+	Sample *Sample
 }
 
 var (
@@ -202,6 +203,12 @@ func ingestSingle(
 		basePath = in.Filename
 	}
 
+	if batch.Sample != nil {
+		if err := batch.Sample.failed[in.Index]; err != nil {
+			return 0, 0, fmt.Errorf("contando páginas de %s: %w", in.Filename, err)
+		}
+	}
+
 	if ext == "zip" {
 		zr, err := zip.OpenReader(in.Path)
 		if err != nil {
@@ -218,41 +225,23 @@ func ingestSingle(
 		vc := 0
 		pages := 0
 		innerIdx := 0
-		for _, zf := range zr.File {
-			if zf.FileInfo().IsDir() || IsIgnoredFile(filepath.Base(zf.Name)) {
-				continue
-			}
+		for _, zf := range supportedEntries(&zr.Reader) {
 			innerName := strings.ToLower(filepath.Base(zf.Name))
-			innerExt := strings.TrimPrefix(filepath.Ext(innerName), ".")
-			if !validDocExt[innerExt] && !validImgExt[innerExt] {
-				continue
-			}
+			innerExt := extensionOf(innerName)
 			innerIdx++
 
 			if err := diskspace.Wait(ctx, cfg.SharedDataDir); err != nil {
 				return vc, pages, err
 			}
-			rc, err := zf.Open()
-			if err != nil {
-				return vc, pages, err
-			}
 			extractedPath := filepath.Join(tmpDir, fmt.Sprintf("%d_%s", innerIdx, innerName))
-			outF, err := os.Create(extractedPath)
-			if err != nil {
-				_ = rc.Close()
+			if err := extractEntry(zf, extractedPath); err != nil {
 				return vc, pages, err
-			}
-			written, cpErr := io.Copy(outF, rc)
-			_ = rc.Close()
-			_ = outF.Close()
-			if cpErr != nil {
-				return vc, pages, cpErr
 			}
 
 			c, p, err := ingestDocument(ctx, cfg, pub, batch, db.ResultFile{
 				Filename:  innerName,
 				FilePath:  basePath + "/" + zf.Name,
-				SizeBytes: written,
+				SizeBytes: int64(zf.UncompressedSize64),
 			}, in.Index, fmt.Sprintf("%d_%d", in.Index, innerIdx), extractedPath, innerExt, taskSharedDir, models, isDuplicate)
 			pages += p
 			if err != nil {
@@ -305,12 +294,29 @@ func ingestDocument(
 	file.DPIY = metadata.DPIY
 	file.HasOCR = metadata.HasOCR
 	file.Compression = metadata.Compression
+	var selected func(int) bool
+	skip := false
+	if batch.Sample != nil {
+		doc := batch.Sample.docs[prefixID]
+		if doc == nil {
+			return 0, 0, fmt.Errorf("sin sorteo para %s", file.Filename)
+		}
+		pagesCSV := doc.csv()
+		file.TotalPages, file.SampledPages = &doc.total, &pagesCSV
+		selected = func(page int) bool { return doc.selected[page] }
+		skip = len(doc.selected) == 0
+	}
 	fileID, err := batch.Files.InsertResultFile(ctx, batch.ResultID, batch.TaskID, file)
 	if err != nil {
 		return 0, 0, fmt.Errorf("registrando %s: %w", file.Filename, err)
 	}
 
-	vc, pages, convErr := convertAndStreamOne(ctx, cfg, pub, fileIdx, fileID, prefixID, srcPath, file.Filename, ext, batch.TaskID, taskSharedDir, models, isDuplicate)
+	// Un archivo sin páginas sorteadas queda registrado, pero no se convierte.
+	if skip {
+		return 1, 0, nil
+	}
+
+	vc, pages, convErr := convertAndStreamOne(ctx, cfg, pub, fileIdx, fileID, prefixID, srcPath, file.Filename, ext, batch.TaskID, taskSharedDir, models, isDuplicate, selected)
 
 	// El registro debe quedar consistente aunque el cliente haya cancelado.
 	dbCtx := context.WithoutCancel(ctx)
@@ -333,6 +339,7 @@ func convertAndStreamOne(
 	prefixID, srcPath, lowerName, ext, taskID, taskSharedDir string,
 	models []string,
 	isDuplicate bool,
+	selected func(page int) bool,
 ) (int, int, error) {
 	if validDocExt[ext] {
 		if isDuplicate {
@@ -349,6 +356,9 @@ func convertAndStreamOne(
 		var mu sync.Mutex
 		published := make(map[string]bool)
 		onPage := func(pageNum int, imgPath string) error {
+			if selected != nil && !selected(pageNum) {
+				return os.Remove(imgPath)
+			}
 			err := pub.PublishJSON(ctx, cfg.WorkerQueue, WorkerPageMessage{
 				Filename:     lowerName,
 				FilePath:     imgPath,
@@ -379,6 +389,9 @@ func convertAndStreamOne(
 		if err != nil {
 			removeUnpublished(taskSharedDir, pagePrefix, published)
 			return 0, len(published), err
+		}
+		if selected != nil {
+			pages = len(published)
 		}
 		return 1, pages, nil
 	}

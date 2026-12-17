@@ -289,6 +289,7 @@ Convierte documentos en paralelo directo a `/shared-data` (`tmpfs`) y publica en
   - `models` *(requerido)*: lista CSV de modelos válidos `{cude, rode, tilde, legibility, blanco}`.
   - `task_id` *(opcional)*: identificador único; si se omite se genera automáticamente.
   - `source_path` *(opcional)*: prefijo de ruta de origen para registrar en `result_file` y mostrar en el reporte Excel.
+  - `sample_percent` *(opcional, **solo admin**)*: entero de 1 a 100 (por defecto 100). Con menos de 100 se sortean páginas sobre el total del lote (redondeando hacia arriba) y solo esas se procesan; otros roles reciben `403`. No aplica a `/api/v1/duplicate` (`400`). La tarea devuelve `sample_percent` y `total_pages`, el CSV de metadatos `paginas_totales` y `paginas_muestra`, y el Excel las columnas "Muestra (%)" y "Páginas del archivo".
   - `empresa_id` *(opcional)*: proyecto (`empresa.id`) del lote. El usuario debe tener una membresía activa en él (`empresa_usuario`), salvo que sea `admin`; si no, responde `403`. Si se omite, se usa la única membresía activa del usuario o, si tiene ninguna o varias, el proyecto `DEFAULT`.
 - **Respuesta `202 Accepted`:**
 ```json

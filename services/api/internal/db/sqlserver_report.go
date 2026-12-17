@@ -39,7 +39,8 @@ func (s *SQLServerStore) ListFileReportRows(
 			       COALESCE(u.role, 'user') AS user_role,
 			       COALESCE(rs.models, '') AS models,
 			       COALESCE(rs.status, 'PENDING') AS status,
-			       r.created_at AS task_created_at
+			       r.created_at AS task_created_at,
+			       rs.sample_percent
 			FROM dbo.result r
 			LEFT JOIN dbo.[user] u ON u.id = r.user_id
 			LEFT JOIN dbo.result_status rs ON rs.result_id = r.id
@@ -69,7 +70,9 @@ func (s *SQLServerStore) ListFileReportRows(
 		SELECT ft.user_id, ft.username, ft.user_role, ft.task_id, rf.filename, rf.file_path,
 		       rf.source, ft.models, ft.status, rf.pages, rf.size_bytes,
 		       COALESCE(pa.alerts_count, 0) + COALESCE(da.alerts_count, 0) AS alerts_count,
-		       rf.created_at AS processed_at
+		       rf.created_at AS processed_at,
+		       ft.sample_percent,
+		       rf.total_pages
 		FROM filtered_tasks ft
 		JOIN dbo.result_file rf ON rf.result_id = ft.result_id
 		LEFT JOIN page_alerts pa ON pa.result_file_id = rf.id

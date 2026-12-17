@@ -57,11 +57,16 @@ func TestSQLServerPersistence(t *testing.T) {
 	resultID, err := store.CreateTask(ctx, taskID, user.ID, 0, 1, "rode")
 	check(err)
 	defer store.DeleteTask(ctx, taskID)
+	check(store.SetTaskSampling(ctx, resultID, 25, 7, 8))
+	fileTotal, sampled := 8, "2;5"
 	fileID, err := store.InsertResultFile(ctx, resultID, taskID, ResultFile{
 		Filename:  "Álbum.pdf",
 		FilePath:  "C:/DIGPYSSKPGN01/PGNDDHH/I2318/Álbum.pdf",
 		Pages:     2,
 		SizeBytes: 2048,
+		// Muestra de 2 de las 8 páginas del archivo.
+		TotalPages:   &fileTotal,
+		SampledPages: &sampled,
 	})
 	check(err)
 	check(store.UpdateResultFilesDir(ctx, taskID, "/documentos/"))
@@ -88,6 +93,9 @@ func TestSQLServerPersistence(t *testing.T) {
 	if task == nil || task.Username != user.Username || task.Status == nil || task.Status.TotalItemsProcessed != 2 {
 		t.Fatalf("reopening database did not preserve task and status: %+v", task)
 	}
+	if st := task.Status; st.SamplePercent == nil || *st.SamplePercent != 25 || st.TotalPages == nil || *st.TotalPages != 8 {
+		t.Fatalf("sampling not preserved: %+v", st)
+	}
 
 	kind, err := reopened.DetectExportKind(ctx, taskID)
 	check(err)
@@ -109,6 +117,9 @@ func TestSQLServerPersistence(t *testing.T) {
 	if len(files) != 1 || files[0].FilePath != "/documentos/Álbum.pdf" || files[0].Carpeta == nil || *files[0].Carpeta != "I2318" {
 		t.Fatalf("unexpected file metadata: %+v", files)
 	}
+	if f := files[0]; f.TotalPages == nil || *f.TotalPages != 8 || f.SampledPages == nil || *f.SampledPages != "2;5" {
+		t.Fatalf("unexpected sampled pages: %+v", f)
+	}
 
 	stop := errors.New("stop reading")
 	calls := 0
@@ -127,6 +138,9 @@ func TestSQLServerPersistence(t *testing.T) {
 	if len(report) != 1 || report[0].TaskID != taskID || report[0].FilePath != "/documentos/Álbum.pdf" ||
 		report[0].AlertsCount != 1 || report[0].Pages != 2 || report[0].SizeBytes != 2048 {
 		t.Fatalf("unexpected report for registered file: %+v", report)
+	}
+	if r := report[0]; r.SamplePercent == nil || *r.SamplePercent != 25 || r.TotalPages == nil || *r.TotalPages != 8 {
+		t.Fatalf("unexpected sampling in report: %+v", r)
 	}
 
 	check(reopened.DeleteTask(ctx, taskID))

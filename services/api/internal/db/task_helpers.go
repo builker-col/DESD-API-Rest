@@ -52,11 +52,13 @@ func scanTask(row interface{ Scan(...any) error }) (Result, error) {
 	var rsTotalFiles, rsTotalFilesProc, rsItemsExp *int
 	var rsModels, rsCurrFile *string
 	var rsLastUpd *time.Time
+	var rsSample, rsTotalPages *int
 
 	if err := row.Scan(
 		&r.ID, &r.CollectionID, &r.UserID, &username, &r.CreatedAt, &r.UpdatedAt,
 		&rsID, &rsResultID, &rsStatus, &rsTotalFiles, &rsTotalFilesProc,
 		&rsItemsExp, &rsItemsProc, &rsModels, &rsCurrFile, &rsLastUpd,
+		&rsSample, &rsTotalPages,
 	); err != nil {
 		return Result{}, err
 	}
@@ -73,6 +75,8 @@ func scanTask(row interface{ Scan(...any) error }) (Result, error) {
 			TotalItemsExpected:  rsItemsExp,
 			Models:              rsModels,
 			CurrentFile:         rsCurrFile,
+			SamplePercent:       rsSample,
+			TotalPages:          rsTotalPages,
 		}
 		if rsItemsProc != nil {
 			st.TotalItemsProcessed = *rsItemsProc
@@ -97,6 +101,7 @@ func scanFileReportRows(rows interface {
 			&r.UserID, &r.Username, &r.UserRole, &r.TaskID,
 			&r.Filename, &r.FilePath, &r.Source, &r.Models, &r.Status,
 			&r.Pages, &r.SizeBytes, &r.AlertsCount, &r.ProcessedAt,
+			&r.SamplePercent, &r.TotalPages,
 		); err != nil {
 			return nil, err
 		}

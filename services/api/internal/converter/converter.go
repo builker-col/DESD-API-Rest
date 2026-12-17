@@ -402,12 +402,7 @@ func convertPDFSingleShot(ctx context.Context, cfg config.ConverterConfig, pdfPa
 }
 
 func convertTIFFWithVips(ctx context.Context, cfg config.ConverterConfig, tiffPath, outputDir, pagePrefix string, onPage PageCallback) (int, error) {
-	nPages := 1
-	if out, err := exec.CommandContext(ctx, "vipsheader", "-f", "n-pages", tiffPath).Output(); err == nil {
-		if n, parseErr := strconv.Atoi(strings.TrimSpace(string(out))); parseErr == nil && n > 0 {
-			nPages = n
-		}
-	}
+	nPages := tiffPages(ctx, tiffPath)
 
 	concurrency := runtime.NumCPU()
 	if nPages < concurrency {
@@ -501,4 +496,29 @@ func MoveFileSafe(src, dst string) error {
 		return err
 	}
 	return os.Remove(src)
+}
+
+// CountPages devuelve las páginas de un archivo sin convertirlo.
+func CountPages(ctx context.Context, path, ext string) (int, error) {
+	switch ext {
+	case "pdf":
+		pages, _, ok := inspectPDF(ctx, path)
+		if !ok {
+			return 0, fmt.Errorf("no se pudieron contar las páginas del PDF")
+		}
+		return pages, nil
+	case "tif", "tiff":
+		return tiffPages(ctx, path), nil
+	default:
+		return 1, nil
+	}
+}
+
+func tiffPages(ctx context.Context, path string) int {
+	if out, err := exec.CommandContext(ctx, "vipsheader", "-f", "n-pages", path).Output(); err == nil {
+		if n, parseErr := strconv.Atoi(strings.TrimSpace(string(out))); parseErr == nil && n > 0 {
+			return n
+		}
+	}
+	return 1
 }

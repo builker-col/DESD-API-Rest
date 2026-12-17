@@ -82,6 +82,8 @@ func WriteFilesExcelReport(w io.Writer, rows []db.FileReportRow) error {
 		"Tamaño (KB)",
 		"Estado Tarea",
 		"Hallazgos / Alertas",
+		"Muestra (%)",
+		"Páginas del archivo",
 	}
 
 	for colIdx, h := range headers {
@@ -89,7 +91,7 @@ func WriteFilesExcelReport(w io.Writer, rows []db.FileReportRow) error {
 		_ = f.SetCellValue(detailSheet, cell, h)
 	}
 	_ = f.SetRowHeight(detailSheet, 1, 24)
-	_ = f.SetCellStyle(detailSheet, "A1", "M1", headerStyle)
+	_ = f.SetCellStyle(detailSheet, "A1", "O1", headerStyle)
 
 	summaries := make(map[string]*userSummary)
 
@@ -113,6 +115,15 @@ func WriteFilesExcelReport(w io.Writer, rows []db.FileReportRow) error {
 			sizeKB,
 			r.Status,
 			r.AlertsCount,
+			100,
+			r.Pages,
+		}
+		// En lotes por muestra, "Páginas" son las procesadas.
+		if r.SamplePercent != nil {
+			values[13] = *r.SamplePercent
+		}
+		if r.TotalPages != nil {
+			values[14] = *r.TotalPages
 		}
 		for colIdx, val := range values {
 			cell, _ := excelize.CoordinatesToCellName(colIdx+1, rowNum)
@@ -154,7 +165,7 @@ func WriteFilesExcelReport(w io.Writer, rows []db.FileReportRow) error {
 	detailWidths := map[string]float64{
 		"A": 18, "B": 13, "C": 26, "D": 30, "E": 42,
 		"F": 13, "G": 11, "H": 12, "I": 24, "J": 10,
-		"K": 14, "L": 15, "M": 19,
+		"K": 14, "L": 15, "M": 19, "N": 13, "O": 20,
 	}
 	for col, width := range detailWidths {
 		_ = f.SetColWidth(detailSheet, col, col, width)
@@ -171,7 +182,7 @@ func WriteFilesExcelReport(w io.Writer, rows []db.FileReportRow) error {
 	if lastDetailRow < 1 {
 		lastDetailRow = 1
 	}
-	_ = f.AutoFilter(detailSheet, fmt.Sprintf("A1:M%d", lastDetailRow), nil)
+	_ = f.AutoFilter(detailSheet, fmt.Sprintf("A1:O%d", lastDetailRow), nil)
 
 	// --- Hoja 2: Resumen por Usuario ---
 	sumHeaders := []string{

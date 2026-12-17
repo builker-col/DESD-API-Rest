@@ -66,6 +66,14 @@ func (s *SQLServerStore) CreateTask(ctx context.Context, taskID string, userID, 
 	return resultID, tx.Commit()
 }
 
+func (s *SQLServerStore) SetTaskSampling(ctx context.Context, resultID, percent int, seed int64, totalPages int) error {
+	_, err := s.pool.ExecContext(ctx, `
+		UPDATE dbo.result_status SET sample_percent = @p1, sample_seed = @p2, total_pages = @p3
+		WHERE result_id = @p4
+	`, percent, seed, totalPages, resultID)
+	return err
+}
+
 func (s *SQLServerStore) FinalizeIngestion(ctx context.Context, resultID int, totalFiles int, expectedItems int) (string, error) {
 	var status string
 	err := s.pool.QueryRowContext(ctx, `
@@ -113,7 +121,7 @@ func (s *SQLServerStore) GetTaskByCollectionID(ctx context.Context, taskID strin
 	r, err := scanTask(s.pool.QueryRowContext(ctx, `
 		SELECT TOP (1) r.id, r.collection_id, r.user_id, u.username, r.created_at, r.updated_at,
 		       rs.id, rs.result_id, rs.status, rs.total_files, rs.total_files_processed,
-		       rs.total_items_expected, rs.total_items_processed, rs.models, rs.current_file, rs.last_updated
+		       rs.total_items_expected, rs.total_items_processed, rs.models, rs.current_file, rs.last_updated, rs.sample_percent, rs.total_pages
 		FROM dbo.result r
 		LEFT JOIN dbo.[user] u ON u.id = r.user_id
 		LEFT JOIN dbo.result_status rs ON rs.result_id = r.id
@@ -156,7 +164,7 @@ func (s *SQLServerStore) ListTasks(ctx context.Context, allowedUserIDs []int, st
 	query := `
 		SELECT r.id, r.collection_id, r.user_id, u.username, r.created_at, r.updated_at,
 		       rs.id, rs.result_id, rs.status, rs.total_files, rs.total_files_processed,
-		       rs.total_items_expected, rs.total_items_processed, rs.models, rs.current_file, rs.last_updated
+		       rs.total_items_expected, rs.total_items_processed, rs.models, rs.current_file, rs.last_updated, rs.sample_percent, rs.total_pages
 		FROM dbo.result r
 		LEFT JOIN dbo.[user] u ON u.id = r.user_id
 		LEFT JOIN dbo.result_status rs ON rs.result_id = r.id

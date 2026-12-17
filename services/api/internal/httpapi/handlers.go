@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"mime"
 	"net/http"
 	"os"
@@ -474,6 +475,25 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request, fields map[s
 	return resultID, true
 }
 
+// requestedSample lee sample_percent (1-100, por defecto 100). Solo un
+// administrador puede pedir menos de 100. Escribe la respuesta de error.
+func requestedSample(w http.ResponseWriter, r *http.Request, fields map[string]string) (int, bool) {
+	raw := strings.TrimSpace(fields["sample_percent"])
+	if raw == "" {
+		return 100, true
+	}
+	percent, err := strconv.Atoi(raw)
+	if err != nil || percent < 1 || percent > 100 {
+		writeJSONError(w, http.StatusBadRequest, "sample_percent must be an integer between 1 and 100")
+		return 0, false
+	}
+	if percent < 100 && !currentUser(r).IsRoleAdmin() {
+		writeJSONError(w, http.StatusForbidden, "Only administrators can process a sample")
+		return 0, false
+	}
+	return percent, true
+}
+
 func (s *Server) handleWorkerUpload(w http.ResponseWriter, r *http.Request) {
 	fields, inputs, uploadDir, err := s.parseStreamingMultipart(r)
 	if err != nil {
@@ -501,6 +521,11 @@ func (s *Server) handleWorkerUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(models) == 0 || len(invalid) > 0 {
 		writeJSONError(w, http.StatusBadRequest, "Invalid models: "+strings.Join(invalid, ", "))
+		return
+	}
+
+	percent, ok := requestedSample(w, r, fields)
+	if !ok {
 		return
 	}
 
@@ -532,8 +557,16 @@ func (s *Server) handleWorkerUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		slog.Error("error ingiriendo archivo", "task_id", taskID, "filename", in.Filename, "error", fileErr)
 	}
-	summary := ingest.FilesStreaming(r.Context(), s.cfg, s.pub,
-		ingest.Batch{ResultID: resultID, TaskID: taskID, Source: "api", Files: s.store}, models, false, inputs, onFileError)
+	batch := ingest.Batch{ResultID: resultID, TaskID: taskID, Source: "api", Files: s.store}
+	if percent < 100 {
+		batch.Sample = ingest.PlanSample(r.Context(), s.cfg, inputs, percent, rand.Int64())
+		if err := s.store.SetTaskSampling(r.Context(), resultID, percent, batch.Sample.Seed, batch.Sample.TotalPages); err != nil {
+			_ = s.store.SetTaskStatus(context.WithoutCancel(r.Context()), resultID, "FAILED", 0)
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	summary := ingest.FilesStreaming(r.Context(), s.cfg, s.pub, batch, models, false, inputs, onFileError)
 	// El registro debe quedar consistente aunque el cliente haya cancelado.
 	dbCtx := context.WithoutCancel(r.Context())
 	if summary.Pages == 0 {
@@ -586,6 +619,15 @@ func (s *Server) handleDuplicateUpload(w http.ResponseWriter, r *http.Request) {
 
 	if len(inputs) == 0 {
 		writeJSONError(w, http.StatusBadRequest, "No file part")
+		return
+	}
+
+	percent, ok := requestedSample(w, r, fields)
+	if !ok {
+		return
+	}
+	if percent < 100 {
+		writeJSONError(w, http.StatusBadRequest, "sample_percent is not supported for duplicate detection")
 		return
 	}
 

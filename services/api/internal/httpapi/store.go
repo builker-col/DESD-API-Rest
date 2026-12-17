@@ -41,6 +41,7 @@ type Store interface {
 	TaskExists(ctx context.Context, taskID string) (bool, error)
 	AllocateUniqueTaskID(ctx context.Context, requested string) (string, error)
 	CreateTask(ctx context.Context, taskID string, userID, empresaID int, totalFiles int, modelsCSV string) (int, error)
+	SetTaskSampling(ctx context.Context, resultID, percent int, seed int64, totalPages int) error
 	FinalizeIngestion(ctx context.Context, resultID int, totalFiles int, expectedItems int) (string, error)
 	SetTaskStatus(ctx context.Context, resultID int, status string, totalFiles int) error
 	GetTaskByCollectionID(ctx context.Context, taskID string) (*db.Result, error)

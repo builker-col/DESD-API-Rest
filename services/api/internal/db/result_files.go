@@ -9,7 +9,7 @@ import (
 
 func (s *Store) ListResultFileMetadata(ctx context.Context, resultID int) ([]ResultFile, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT filename, file_path, file_format, dpi_x, dpi_y, has_ocr, compression, dup_revisado, carpeta, api_version
+		SELECT filename, file_path, file_format, dpi_x, dpi_y, has_ocr, compression, dup_revisado, carpeta, api_version, total_pages, sampled_pages
 		FROM result_file WHERE result_id = $1 ORDER BY id
 	`, resultID)
 	if err != nil {
@@ -21,7 +21,7 @@ func (s *Store) ListResultFileMetadata(ctx context.Context, resultID int) ([]Res
 
 func (s *SQLServerStore) ListResultFileMetadata(ctx context.Context, resultID int) ([]ResultFile, error) {
 	rows, err := s.pool.QueryContext(ctx, `
-		SELECT filename, file_path, file_format, dpi_x, dpi_y, has_ocr, compression, dup_revisado, carpeta, api_version
+		SELECT filename, file_path, file_format, dpi_x, dpi_y, has_ocr, compression, dup_revisado, carpeta, api_version, total_pages, sampled_pages
 		FROM dbo.result_file WHERE result_id = @p1 ORDER BY id
 	`, resultID)
 	if err != nil {
@@ -39,7 +39,7 @@ func scanResultFileMetadata(rows interface {
 	var files []ResultFile
 	for rows.Next() {
 		var f ResultFile
-		if err := rows.Scan(&f.Filename, &f.FilePath, &f.FileFormat, &f.DPIX, &f.DPIY, &f.HasOCR, &f.Compression, &f.DupRevisado, &f.Carpeta, &f.APIVersion); err != nil {
+		if err := rows.Scan(&f.Filename, &f.FilePath, &f.FileFormat, &f.DPIX, &f.DPIY, &f.HasOCR, &f.Compression, &f.DupRevisado, &f.Carpeta, &f.APIVersion, &f.TotalPages, &f.SampledPages); err != nil {
 			return nil, err
 		}
 		files = append(files, f)
@@ -53,8 +53,8 @@ func (s *Store) InsertResultFile(ctx context.Context, resultID int, taskID strin
 	var id int
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO result_file (result_id, task_id, filename, file_path, source, pages, size_bytes, created_at,
-		                         file_format, dpi_x, dpi_y, has_ocr, compression, carpeta, api_version, empresa_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
+		                         file_format, dpi_x, dpi_y, has_ocr, compression, carpeta, api_version, total_pages, sampled_pages, empresa_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
 		        (SELECT empresa_id FROM result WHERE id = $1))
 		RETURNING id
 	`, resultFileArgs(resultID, taskID, f, time.Now())...).Scan(&id)
@@ -65,9 +65,9 @@ func (s *SQLServerStore) InsertResultFile(ctx context.Context, resultID int, tas
 	var id int
 	err := s.pool.QueryRowContext(ctx, `
 		INSERT INTO dbo.result_file (result_id, task_id, filename, file_path, source, pages, size_bytes, created_at,
-		                             file_format, dpi_x, dpi_y, has_ocr, compression, carpeta, api_version, empresa_id)
+		                             file_format, dpi_x, dpi_y, has_ocr, compression, carpeta, api_version, total_pages, sampled_pages, empresa_id)
 		OUTPUT INSERTED.id
-		SELECT @p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9, @p10, @p11, @p12, @p13, @p14, @p15, r.empresa_id
+		SELECT @p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9, @p10, @p11, @p12, @p13, @p14, @p15, @p16, @p17, r.empresa_id
 		FROM dbo.result r WHERE r.id = @p1
 	`, resultFileArgs(resultID, taskID, f, time.Now().UTC())...).Scan(&id)
 	return id, err
@@ -83,7 +83,7 @@ func resultFileArgs(resultID int, taskID string, f ResultFile, createdAt time.Ti
 		carpeta = ExtractCarpeta(f.FilePath)
 	}
 	return []any{resultID, taskID, f.Filename, f.FilePath, source, f.Pages, f.SizeBytes, createdAt,
-		f.FileFormat, f.DPIX, f.DPIY, f.HasOCR, f.Compression, carpeta, version.API}
+		f.FileFormat, f.DPIX, f.DPIY, f.HasOCR, f.Compression, carpeta, version.API, f.TotalPages, f.SampledPages}
 }
 
 func (s *Store) SetResultFilePages(ctx context.Context, fileID, pages int) error {

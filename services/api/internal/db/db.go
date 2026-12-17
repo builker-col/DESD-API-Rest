@@ -60,16 +60,19 @@ func (u *User) IsRoleEncargado() bool {
 }
 
 type ResultStatus struct {
-	ID                  int       `json:"id"`
-	ResultID            int       `json:"result_id"`
-	Status              string    `json:"status"`
-	TotalFiles          *int      `json:"total_files"`
-	TotalFilesProcessed *int      `json:"total_files_processed"`
-	TotalItemsExpected  *int      `json:"total_items_expected,omitempty"`
-	TotalItemsProcessed int       `json:"total_items_processed"`
-	Models              *string   `json:"models"`
-	CurrentFile         *string   `json:"current_file"`
-	LastUpdated         time.Time `json:"last_updated"`
+	ID                  int     `json:"id"`
+	ResultID            int     `json:"result_id"`
+	Status              string  `json:"status"`
+	TotalFiles          *int    `json:"total_files"`
+	TotalFilesProcessed *int    `json:"total_files_processed"`
+	TotalItemsExpected  *int    `json:"total_items_expected,omitempty"`
+	TotalItemsProcessed int     `json:"total_items_processed"`
+	Models              *string `json:"models"`
+	CurrentFile         *string `json:"current_file"`
+	// SamplePercent y TotalPages solo existen en lotes procesados por muestra.
+	SamplePercent *int      `json:"sample_percent,omitempty"`
+	TotalPages    *int      `json:"total_pages,omitempty"`
+	LastUpdated   time.Time `json:"last_updated"`
 }
 
 type Result struct {
@@ -108,6 +111,9 @@ type ResultFile struct {
 	DupRevisado bool      `json:"dup_revisado"`
 	Carpeta     *string   `json:"carpeta,omitempty"`
 	APIVersion  *string   `json:"api_version,omitempty"`
+	// TotalPages y SampledPages (p. ej. "2;7;9") solo existen en lotes por muestra.
+	TotalPages   *int    `json:"total_pages,omitempty"`
+	SampledPages *string `json:"sampled_pages,omitempty"`
 }
 
 const (
@@ -201,6 +207,9 @@ type FileReportRow struct {
 	SizeBytes   int64
 	AlertsCount int
 	ProcessedAt time.Time
+	// SamplePercent y TotalPages son nil cuando el lote se procesó completo.
+	SamplePercent *int
+	TotalPages    *int
 }
 
 type Store struct {
@@ -779,6 +788,15 @@ func (s *Store) CreateTask(ctx context.Context, taskID string, userID, empresaID
 	return resultID, tx.Commit(ctx)
 }
 
+// SetTaskSampling registra que el lote solo procesa una muestra de sus páginas.
+func (s *Store) SetTaskSampling(ctx context.Context, resultID, percent int, seed int64, totalPages int) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE result_status SET sample_percent = $1, sample_seed = $2, total_pages = $3
+		WHERE result_id = $4
+	`, percent, seed, totalPages, resultID)
+	return err
+}
+
 func (s *Store) FinalizeIngestion(ctx context.Context, resultID int, totalFiles int, expectedItems int) (string, error) {
 	var status string
 	err := s.pool.QueryRow(ctx, `
@@ -827,7 +845,7 @@ func (s *Store) GetTaskByCollectionID(ctx context.Context, taskID string) (*Resu
 	r, err := scanTask(s.pool.QueryRow(ctx, `
 		SELECT r.id, r.collection_id, r.user_id, u.username, r.created_at, r.updated_at,
 		       rs.id, rs.result_id, rs.status::text, rs.total_files, rs.total_files_processed,
-		       rs.total_items_expected, rs.total_items_processed, rs.models, rs.current_file, rs.last_updated
+		       rs.total_items_expected, rs.total_items_processed, rs.models, rs.current_file, rs.last_updated, rs.sample_percent, rs.total_pages
 		FROM result r
 		LEFT JOIN "user" u ON u.id = r.user_id
 		LEFT JOIN result_status rs ON rs.result_id = r.id
@@ -890,7 +908,7 @@ func (s *Store) ListTasks(ctx context.Context, allowedUserIDs []int, statusFilte
 	query := `
 		SELECT r.id, r.collection_id, r.user_id, u.username, r.created_at, r.updated_at,
 		       rs.id, rs.result_id, rs.status::text, rs.total_files, rs.total_files_processed,
-		       rs.total_items_expected, rs.total_items_processed, rs.models, rs.current_file, rs.last_updated
+		       rs.total_items_expected, rs.total_items_processed, rs.models, rs.current_file, rs.last_updated, rs.sample_percent, rs.total_pages
 		FROM result r
 		LEFT JOIN "user" u ON u.id = r.user_id
 		LEFT JOIN result_status rs ON rs.result_id = r.id
@@ -1003,7 +1021,8 @@ func (s *Store) ListFileReportRows(
 			       COALESCE(u.role, 'user') AS user_role,
 			       COALESCE(rs.models, '') AS models,
 			       COALESCE(rs.status::text, 'PENDING') AS status,
-			       r.created_at AS task_created_at
+			       r.created_at AS task_created_at,
+			       rs.sample_percent
 			FROM result r
 			LEFT JOIN "user" u ON u.id = r.user_id
 			LEFT JOIN result_status rs ON rs.result_id = r.id
@@ -1042,7 +1061,9 @@ func (s *Store) ListFileReportRows(
 		       rf.pages,
 		       rf.size_bytes,
 		       COALESCE(pa.alerts_count, 0) + COALESCE(da.alerts_count, 0) AS alerts_count,
-		       rf.created_at AS processed_at
+		       rf.created_at AS processed_at,
+		       ft.sample_percent,
+		       rf.total_pages
 		FROM filtered_tasks ft
 		JOIN result_file rf ON rf.result_id = ft.result_id
 		LEFT JOIN page_alerts pa ON pa.result_file_id = rf.id
