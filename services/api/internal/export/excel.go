@@ -121,6 +121,10 @@ func WriteFilesExcelReport(w io.Writer, rows []db.FileReportRow) error {
 		// En lotes por muestra, "Páginas" son las procesadas.
 		if r.SamplePercent != nil {
 			values[13] = *r.SamplePercent
+			// Sin páginas sorteadas no se revisó: un 0 parecería "sin hallazgos".
+			if r.Pages == 0 {
+				values[12] = ""
+			}
 		}
 		if r.TotalPages != nil {
 			values[14] = *r.TotalPages

@@ -42,7 +42,7 @@ func (s *Store) DetectExportKind(ctx context.Context, taskID string) (string, er
 
 func (s *Store) ForEachResultPage(ctx context.Context, taskID string, visit func(ResultPageExport) error) error {
 	rows, err := s.pool.Query(ctx, `
-		SELECT rf.task_id, rf.filename, rf.file_path, rp.pagina,
+		SELECT rf.id, rf.task_id, rf.filename, rf.file_path, rp.pagina,
 		       rp.es_rotado, rp.conf_rotacion::double precision,
 		       rp.es_inclinado, rp.conf_inclinacion::double precision,
 		       rp.tiene_corte, rp.conf_corte::double precision,

@@ -11,7 +11,7 @@ func scanResultPageExport(row resultExportRow) (ResultPageExport, error) {
 	var filePath sql.NullString
 	var confRot, confInc, confCorte, confLeg, confBlanco, tiempo sql.NullFloat64
 	if err := row.Scan(
-		&out.TaskID, &out.Filename, &filePath, &out.Pagina,
+		&out.ResultFileID, &out.TaskID, &out.Filename, &filePath, &out.Pagina,
 		&out.EsRotado, &confRot,
 		&out.EsInclinado, &confInc,
 		&out.TieneCorte, &confCorte,

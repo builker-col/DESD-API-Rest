@@ -164,7 +164,10 @@ func ResolveFieldnames(ctx context.Context, store ResultStore, taskID, formato s
 	return workerNormalOrder, true, nil
 }
 
-func StreamCSV(ctx context.Context, store ResultStore, w io.Writer, taskID, formato string, fieldnames []string) error {
+// StreamCSV escribe el CSV de resultados. Con los archivos de un lote por
+// muestra, el formato detallado incluye también las páginas no procesadas, con
+// las columnas de resultado vacías.
+func StreamCSV(ctx context.Context, store ResultStore, w io.Writer, taskID, formato string, fieldnames []string, files ...db.ResultFile) error {
 	bw := bufio.NewWriterSize(w, 64*1024)
 	cw := csv.NewWriter(bw)
 
@@ -194,7 +197,14 @@ func StreamCSV(ctx context.Context, store ResultStore, w io.Writer, taskID, form
 			})
 		})
 	} else {
+		gaps := unprocessedPages{w: cw, taskID: taskID}
+		if formato != "no_tecnico" {
+			gaps.files = files
+		}
 		err = store.ForEachResultPage(ctx, taskID, func(page db.ResultPageExport) error {
+			if err := gaps.before(page.ResultFileID, page.Pagina); err != nil {
+				return err
+			}
 			preds := expandPagePredictions(page)
 			pageStr := strconv.Itoa(page.Pagina)
 			tiempoStr := formatOptionalFloat(page.TiempoInferencia)
@@ -234,6 +244,9 @@ func StreamCSV(ctx context.Context, store ResultStore, w io.Writer, taskID, form
 			}
 			return nil
 		})
+		if err == nil {
+			err = gaps.rest()
+		}
 	}
 	if err != nil {
 		return err
@@ -279,4 +292,67 @@ func ToFile(ctx context.Context, store ResultStore, taskID, formato, destPath st
 	}
 	cleanup = false
 	return true, nil
+}
+
+// unprocessedPages intercala filas vacías para las páginas sin resultado. Los
+// archivos y los resultados vienen ordenados por id de archivo y página.
+type unprocessedPages struct {
+	w      *csv.Writer
+	taskID string
+	files  []db.ResultFile
+	// written es la última página ya cubierta del primer archivo pendiente.
+	written int
+}
+
+// before completa lo que precede a la página page del archivo fileID.
+func (u *unprocessedPages) before(fileID, page int) error {
+	for len(u.files) > 0 && u.files[0].ID < fileID {
+		if err := u.closeFile(); err != nil {
+			return err
+		}
+	}
+	if len(u.files) == 0 || u.files[0].ID != fileID {
+		return nil
+	}
+	if err := u.blank(page - 1); err != nil {
+		return err
+	}
+	u.written = page
+	return nil
+}
+
+func (u *unprocessedPages) rest() error {
+	for len(u.files) > 0 {
+		if err := u.closeFile(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (u *unprocessedPages) closeFile() error {
+	if total := u.files[0].TotalPages; total != nil {
+		if err := u.blank(*total); err != nil {
+			return err
+		}
+	}
+	u.files, u.written = u.files[1:], 0
+	return nil
+}
+
+// blank escribe las páginas pendientes del primer archivo hasta last.
+func (u *unprocessedPages) blank(last int) error {
+	f := u.files[0]
+	if f.TotalPages == nil {
+		return nil
+	}
+	for page := u.written + 1; page <= last; page++ {
+		row := []string{spreadsheetText(u.taskID), spreadsheetText(f.Filename), strconv.Itoa(page),
+			"", "", "", "", spreadsheetText(f.FilePath)}
+		if err := u.w.Write(row); err != nil {
+			return err
+		}
+		u.written = page
+	}
+	return nil
 }

@@ -39,7 +39,7 @@ func (s *SQLServerStore) DetectExportKind(ctx context.Context, taskID string) (s
 
 func (s *SQLServerStore) ForEachResultPage(ctx context.Context, taskID string, visit func(ResultPageExport) error) error {
 	rows, err := s.pool.QueryContext(ctx, `
-		SELECT rf.task_id, rf.filename, rf.file_path, rp.pagina,
+		SELECT rf.id, rf.task_id, rf.filename, rf.file_path, rp.pagina,
 		       rp.es_rotado, CAST(rp.conf_rotacion AS float),
 		       rp.es_inclinado, CAST(rp.conf_inclinacion AS float),
 		       rp.tiene_corte, CAST(rp.conf_corte AS float),

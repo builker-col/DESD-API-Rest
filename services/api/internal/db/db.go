@@ -122,6 +122,7 @@ const (
 )
 
 type ResultPageExport struct {
+	ResultFileID     int
 	TaskID           string
 	Filename         string
 	FilePath         string

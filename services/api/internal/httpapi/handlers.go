@@ -881,7 +881,8 @@ func (s *Server) exportableTask(w http.ResponseWriter, r *http.Request) *db.Resu
 }
 
 func (s *Server) handleExportCSV(w http.ResponseWriter, r *http.Request) {
-	if s.exportableTask(w, r) == nil {
+	task := s.exportableTask(w, r)
+	if task == nil {
 		return
 	}
 	taskID := r.PathValue("task_id")
@@ -900,12 +901,21 @@ func (s *Server) handleExportCSV(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// En un lote por muestra hacen falta los archivos para listar lo no procesado.
+	var files []db.ResultFile
+	if task.Status != nil && task.Status.SamplePercent != nil {
+		if files, err = s.store.ListResultFileMetadata(r.Context(), task.ID); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "Failed to load file metadata")
+			return
+		}
+	}
+
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.csv"`, taskID))
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(http.StatusOK)
 
-	_ = export.StreamCSV(r.Context(), s.store, w, taskID, formato, fieldnames)
+	_ = export.StreamCSV(r.Context(), s.store, w, taskID, formato, fieldnames, files...)
 }
 
 func (s *Server) handleFileMetadataCSV(w http.ResponseWriter, r *http.Request) {
