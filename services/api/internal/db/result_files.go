@@ -87,12 +87,12 @@ func resultFileArgs(resultID int, taskID string, f ResultFile, createdAt time.Ti
 }
 
 func (s *Store) SetResultFilePages(ctx context.Context, fileID, pages int) error {
-	_, err := s.pool.Exec(ctx, `UPDATE result_file SET pages = $1 WHERE id = $2`, pages, fileID)
+	_, err := s.pool.Exec(ctx, `UPDATE result_file SET pages = $1, total_pages = COALESCE(total_pages, $1) WHERE id = $2`, pages, fileID)
 	return err
 }
 
 func (s *SQLServerStore) SetResultFilePages(ctx context.Context, fileID, pages int) error {
-	_, err := s.pool.ExecContext(ctx, `UPDATE dbo.result_file SET pages = @p1 WHERE id = @p2`, pages, fileID)
+	_, err := s.pool.ExecContext(ctx, `UPDATE dbo.result_file SET pages = @p1, total_pages = COALESCE(total_pages, @p1) WHERE id = @p2`, pages, fileID)
 	return err
 }
 

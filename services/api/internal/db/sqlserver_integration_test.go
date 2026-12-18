@@ -69,6 +69,8 @@ func TestSQLServerPersistence(t *testing.T) {
 		SampledPages: &sampled,
 	})
 	check(err)
+	// Fijar las páginas procesadas no cambia el total de un lote por muestra.
+	check(store.SetResultFilePages(ctx, fileID, 2))
 	check(store.UpdateResultFilesDir(ctx, taskID, "/documentos/"))
 
 	// Seed result_page rows as written by the Python worker.

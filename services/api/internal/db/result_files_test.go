@@ -48,15 +48,15 @@ func TestLoadMigrationsSequence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadMigrations(postgres): %v", err)
 	}
-	if len(pg) != 12 {
-		t.Fatalf("postgres migrations = %d, want 12", len(pg))
+	if len(pg) != 13 {
+		t.Fatalf("postgres migrations = %d, want 13", len(pg))
 	}
 
 	ms, err := loadMigrations("sqlserver")
 	if err != nil {
 		t.Fatalf("loadMigrations(sqlserver): %v", err)
 	}
-	if len(ms) != 13 {
-		t.Fatalf("sqlserver migrations = %d, want 13", len(ms))
+	if len(ms) != 14 {
+		t.Fatalf("sqlserver migrations = %d, want 14", len(ms))
 	}
 }
